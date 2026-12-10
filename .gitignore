@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# System
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.log
+
+# Credentials
+.env
+.env.*
+!.env.example
+
+# Local data
+incoming_data/
+outputs/
+
+# Protect raw data before storage configuration
+data/raw/*
+!data/raw/.gitkeep
+
+# Protect standardized data
+data/standardized/*
+!data/standardized/.gitkeep
