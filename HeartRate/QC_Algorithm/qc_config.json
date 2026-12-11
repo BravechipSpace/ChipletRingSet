@@ -1,0 +1,120 @@
+{
+  "paths": {
+    "input_root": "E:\\PycharmProjects\\ActivityHeartRate\\data\\148大为试采数据", // 数据根目录：下面每个受试者一个文件夹，受试者下面是日期_场景
+    "report_output_dir": "E:\\PycharmProjects\\ActivityHeartRate\\148大为试采数据QC" // QC 报告输出目录
+  },
+  "input": {
+    "subject_folders": "immediate_subfolders", // 根目录下每个子文件夹是一个受试者；脚本实际按 受试者/场景/戒指 自动发现
+    "raw_subdir": "戒指", // 每个场景里的原始戒指目录；也兼容 raw/
+    "polar_subdir": "polar", // 每个场景里的 Polar 目录；为空时只做原始信号 QC
+    "file_pattern": "心率2026*.csv", // 保留兼容字段；脚本实际按 .csv 扩展名发现原始文件
+    "polar_file_pattern": "*.CSV", // 保留兼容字段；脚本实际按 .csv 扩展名发现 Polar 文件
+    "encoding": "utf-8-sig", // CSV 读取/写出编码
+    "delimiter": ",", // CSV 分隔符
+    "timestamp_column": "time", // 原始 CSV 时间戳列名
+    "timestamp_unit": "auto", // auto：自动识别拆分 64 位 / 完整 epoch 毫秒
+    "sample_rate_hz": 100.0, // 厂家标称采样率；DSP 使用实测值
+    "acc_columns": ["accX", "accY", "accZ"], // 三轴 ACC 列名
+    "ppg_channels": ["green"], // PPG 通道；本任务只有一个绿色通道
+    "packet_rows": 10, // 每个 packet 的行数
+    "max_records": null, // 最多处理多少条场景记录；null 表示全部
+    "write_preprocessed_data": false // 是否写出 preprocess_data；多受试者建议关闭，避免同名 CSV 冲突
+  },
+  "windows": {
+    "window_sec": 5.0, // QC 窗口长度，秒
+    "step_sec": 1.0 // QC 滑窗步长，秒
+  },
+  "trim": {
+    "start_s": 60.0, // QC 前裁掉开头多少秒；10 min 场景取中间 8 min
+    "end_s": 60.0 // QC 后裁掉结尾多少秒；短记录裁剪后不足 30 s 时自动不裁剪
+  },
+  "quality": {
+    "completeness_unusable_pct": 80.0, // 数据完整度低于此值判不可用
+    "ppg_usable_score": 55.0, // 原 QC 核心的 PPG 可用分界线
+    "acc_usable_score": 55.0, // 原 QC 核心的 ACC 可用分界线
+    "grade_excellent": 85.0, // 优秀分数线
+    "grade_good": 70.0, // 良好分数线
+    "grade_attention": 55.0, // 需关注分数线
+    "freeze_min_s": 1.0, // 冻结段最短持续时间，秒
+    "freeze_warn_s": 5.0, // 冻结告警时长，秒
+    "freeze_fail_s": 30.0 // 冻结判不可用（设备可能卡死）的时长，秒
+  },
+  "file_checks": {
+    "min_duration_s": 60.0, // 记录时长低于此值给告警；建议每条场景至少 1 分钟
+    "min_polar_cov": 0.50, // 戒指与 Polar 的最小重叠覆盖率；仅在有 Polar 时检查
+    "max_abs_offset_s": 120.0, // 戒指起点与 Polar 起点的最大允许偏移，秒
+    "max_clock_jump_s": 0.40, // 判定时间戳大跳变的步长阈值，秒
+    "max_missing_packet_frac": 0.01, // 预计丢包比例上限（1%）
+    "fs_tolerance_frac": 0.10 // 实测采样率与标称采样率的最大允许偏差（10%）
+  },
+  "window_checks": {
+    "hr_lo_bpm": 30.0, // HR 搜索下限，bpm
+    "hr_hi_bpm": 240.0, // HR 搜索上限，bpm
+    "band_lo_hz": 0.5, // HR 分析带通下限，Hz
+    "band_hi_hz": 4.0, // HR 分析带通上限，Hz
+    "acdc_min": 0.0002, // 窗口 AC/DC 下限
+    "flat_frac_max": 0.10, // 窗口平坦线比例上限
+    "acc_std_min_mg": 20.0, // ACC 频带能量下限，用于判断“是否有运动”
+    "acc_std_max_mg": 1500.0, // ACC 频带能量上限，超过视为运动过强
+    "coh_max_warn": 0.80, // PPG-ACC 最大相干性告警阈值
+    "cohat_warn": 0.60, // PPG-ACC 在 ACC 主频处相干性告警阈值
+    "gait_frac_warn": 0.60, // 步态谐波匹配窗口比例告警阈值
+    "hr_ratio_warn": 0.10, // HR 频带/主峰功率比告警阈值（真实运动场景适当放宽）
+    "hr_snr_warn": 2.0, // HR 频带 SNR 告警阈值
+    "spectral_entropy_warn": 0.92 // 频谱熵告警阈值；越接近 1 频谱越平（0.92 更适合低幅/运动）
+  },
+  "summary_checks": {
+    "bad_window_frac_warn": 0.30, // 坏窗口比例告警阈值
+    "bad_window_frac_fail": 0.75, // 坏窗口比例失败阈值
+    "spec_flat_frac_warn": 0.30, // 频谱过平窗口比例告警阈值
+    "hr_weak_frac_warn": 0.50 // HR 频带偏弱窗口比例告警阈值
+  },
+  "hardware": {
+    "acc_full_scale_mg": 16000.0, // ACC 满量程，mg；如果实际是 ±8 g，请改成 8000
+    "acc_range_warn_pct": 90.0, // ACC 峰值达到满量程的百分比，告警阈值
+    "acc_range_fail_pct": 99.0, // ACC 峰值达到满量程的百分比，强告警阈值
+    "acc_plateau_warn_frac": 0.0005, // ACC 峰值平台样本比例告警阈值（0.05%）
+    "acc_plateau_fail_frac": 0.01, // ACC 峰值平台样本比例强告警阈值（1%）
+    "max_saturation_frac": 0.01, // PPG 饱和样本比例告警阈值（1%）
+    "saturation_fail_frac": 0.05, // PPG 饱和样本比例失败阈值（5%）
+    "min_duration_s": 60.0, // 记录时长低于此值给硬件告警，秒
+    "min_duration_fail_s": 30.0, // 记录时长低于此值判硬件失败，秒
+    "max_packet_loss_frac": 0.01, // 丢包比例告警阈值（1%）
+    "packet_loss_fail_frac": 0.05, // 丢包比例失败阈值（5%）
+    "max_nan_frac": 0.001, // PPG/ACC NaN 比例告警阈值（0.1%）
+    "nan_fail_frac": 0.05, // PPG/ACC NaN 比例失败阈值（5%）
+    "fs_warn_frac": 0.02, // 采样率偏差告警阈值（2%）
+    "fs_fail_frac": 0.10, // 采样率偏差失败阈值（10%）
+    "max_freeze_s": 5.0, // ACC 冻结告警时长，秒
+    "freeze_fail_s": 30.0, // ACC 冻结失败时长，秒
+    "max_clock_jump_frac": 0.001, // 时间戳大跳变包比例告警阈值（0.1%）
+    "max_clock_jump_fail_frac": 0.05, // 时间戳大跳变包比例失败阈值（5%）
+    "max_reversed_frac": 0.001, // 时间戳负步进包比例告警阈值（0.1%）
+    "green_unique_min": 10, // PPG 不同取值的最少数量；低于此值判分辨率过低
+    "acc_mag_mean_min_mg": 200.0, // ACC 模长均值下限，mg；用于发现未佩戴/量程配置错误
+    "acc_mag_mean_max_mg": 3000.0 // ACC 模长均值上限，mg
+  },
+  "signal": {
+    "usable_pass_frac": 0.70, // PPG 可用窗口比例通过阈值（70%；真实运动场景不再要求 80%）
+    "usable_fail_frac": 0.25, // PPG 可用窗口比例失败阈值（25%；只有极差才判死）
+    "bad_window_pass_frac": 0.30, // 坏窗口比例通过阈值（30%）
+    "bad_window_fail_frac": 0.75, // 坏窗口比例失败阈值（75%）
+    "ppg_score_pass": 55.0, // PPG 质量得分通过阈值
+    "ppg_score_fail": 30.0, // PPG 质量得分失败阈值
+    "snr_pass": 4.0, // 峰值 SNR 通过阈值
+    "snr_fail": 2.0, // 峰值 SNR 失败阈值
+    "entropy_warn": 0.92, // 频谱熵告警阈值；低幅/运动场景不再用 0.88 一刀切
+    "acdc_min": 0.0002, // AC/DC 下限（低于此值视为低灌注/接触差）
+    "acdc_warn": 0.0010, // AC/DC 偏低告警阈值（低幅信号，建议训练降权）
+    "flat_frac_max": 0.10, // 平坦线比例上限
+    "coh_warn": 0.80, // PPG-ACC 相干性告警阈值；只在确实有运动时生效
+    "gait_warn": 0.60, // 步态匹配窗口比例告警阈值；只在确实有运动时生效
+    "hr_observable_pass_frac": 0.50, // 有 Polar 时，HR 可观测窗口比例通过阈值
+    "hr_observable_fail_frac": 0.10, // 有 Polar 时，HR 可观测窗口比例失败阈值
+    "hr_ratio_warn": 0.10, // 有 Polar 时，HR 频带/主峰功率比告警阈值
+    "oracle_within5_warn": 20.0 // 有 Polar 时，最优 PPG 峰落在 ±5 bpm 内的窗口比例告警阈值（%）
+  },
+  "report": {
+    "make_plots": true // 是否生成 PNG 图；命令行 --no-plots 可覆盖
+  }
+}
