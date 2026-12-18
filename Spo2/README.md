@@ -39,18 +39,16 @@
 2. 戒指佩戴在食指，建议偏紧佩戴，避免漏光；每测试一组重新调整佩戴位置；参考设备按说明放置。
 3. 静坐/站立：每分钟检测一次，连续 10 次；记录每次时间和读数。
 4. 低氧：按 95~90、90~85、85~75% 分段；每个平台稳定后记录，3 人 × 3 次。
-5. 导出戒指 `ring.csv`/`spo2.csv` 和场景日志；如有参考设备，导出 `reference_spo2.csv`。
+5. 导出戒指数据 `ring.csv`和金标数据 `reference_spo2.csv`。
 
 ## 6. 数据格式
 
 | 文件 | 内容 | 主要字段 |
 |---|---|---|
 | `ring.csv` | 戒指原始数据（参考睡眠格式） | `time, greenData, redData, irData, accX, accY, accZ, gyroX, gyroY, gyroZ, temper0, temper1, temper2` |
-| `spo2.csv` | 戒指血氧结果 | `timestamp, spo2_pct, pulse_rate_bpm, perfusion_index, quality` |
 | `reference_spo2.csv` | Masimo 参考 | `timestamp, spo2_pct, pulse_rate_bpm, perfusion_index` |
-| `session.json` | 会话元数据 | 受试者、设备、固件、佩戴位置、场景、目标 SpO₂、操作员 |
 
-> 以上文件放在 `Spo2/data/` 下，建议按 `sub-XXX/ses-XXX/` 组织。
+> 以上文件放在 `Spo2/data/` 下。
 
 ## 7. 质量控制
 
@@ -65,9 +63,13 @@
 - 无金标时：重复测量一致性、静坐/站立差异、低氧平台趋势、信号覆盖率。
 - 分场景（静坐/站立/低氧）报告。
 
-> 原始测试表曾将误差阈值写作 `bpm≤3 / bpm≤5 / bpm≤10`，血氧误差通常以 `%SpO₂` 表示；正式发布前需确认单位。
-
 ## 9. 已知限制
 
 - 低氧样本仅 3 人 × 3 次，样本量有限；低氧协议需要医疗监护。
 - 肤色、末梢循环、佩戴松紧和环境光会影响 PPG/SpO₂。
+
+## 10. QC 算法说明
+
+`QC_Algorithm` 是该算法的**信号质量评估算法**，用于在训练/评测前检查 PPG 信号质量、血氧读数连续性、静坐/站立稳定性、低氧平台稳定性以及与 Masimo 参考的时间对齐情况，输出每条记录的质量评分、异常原因和可用性标签，用于过滤或降权低质量样本。
+
+具体的输入格式、运行方法、阈值配置和输出字段见 `QC_Algorithm/README.md`（随该目录补充）。
