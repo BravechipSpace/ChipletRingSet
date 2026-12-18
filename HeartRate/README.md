@@ -34,7 +34,7 @@
 | 设备 | 用途 |
 |---|---|
 | 勇芯智能戒指 | 原始 PPG/ACC |
-| Polar 心率带 | HR 间期金标 |
+| Polar 心率带 | HR 金标 |
 | 手机/工作站 | 时间同步、场景记录 |
 
 ## 5. 采集步骤与要求
@@ -90,7 +90,7 @@ Polar CSV 分为两段：
 1. **概要行**：`Name, Sport, Date, Start time, Duration, Total distance, Average heart rate, Average speed, Max speed, ...`
 2. **逐秒采样**：`Sample rate, Time, HR (bpm), Speed (km/h), Pace (min/km), Cadence, Altitude (m), Stride length (m), Distances (m), Temperatures (C), Power (W)`
 
-其中 `HR (bpm)` 为逐秒心率；R-R 间期如需使用，从 Polar Flow/Kubios 导出。
+其中 `HR (bpm)` 为逐秒心率。
 
 
 ## 7. 质量控制
@@ -109,4 +109,9 @@ Polar CSV 分为两段：
 ## 9. 已知限制
 
 - 运动伪影、佩戴松紧、手臂摆动和胸带滑移会影响 PPG 质量。
-- 戒指 `time` 字段需要执行 `process_ppg.py` 脚本将其处理成可用的时间戳格式。
+
+## 10. QC 算法说明
+
+`QC_Algorithm` 是该算法的**信号质量评估算法**，用于在训练/分析前检查戒指硬件状态与 PPG 信号质量，区分“硬件/导出异常”和“运动伪影/佩戴问题”，输出质量评分、异常原因和可用性标签，用于过滤或降权低质量样本；没有 Polar 金标时也可单独评估戒指自身信号质量。
+
+具体的输入格式、运行方法、阈值配置和输出字段见 [`QC_Algorithm/README.md`](QC_Algorithm/README.md)。
