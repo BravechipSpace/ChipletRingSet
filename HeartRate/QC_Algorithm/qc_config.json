@@ -1,13 +1,13 @@
 {
   "paths": {
-    "input_root": "E:\\PycharmProjects\\ActivityHeartRate\\data\\148大为试采数据", // 数据根目录：下面每个受试者一个文件夹，受试者下面是日期_场景
-    "report_output_dir": "E:\\PycharmProjects\\ActivityHeartRate\\148大为试采数据QC" // QC 报告输出目录
+    "input_root": "E:\\Data\\ChipletRingSet\\HeartRate\\data\\P01", // 数据根目录：下面每个受试者一个文件夹，受试者下面是日期_场景
+    "report_output_dir": "E:\\PycharmProjects\\ActivityHeartRate\\HR_QC_Algorithm_v2\\P01_QC_out" // QC 报告输出目录
   },
   "input": {
     "subject_folders": "immediate_subfolders", // 根目录下每个子文件夹是一个受试者；脚本实际按 受试者/场景/戒指 自动发现
     "raw_subdir": "戒指", // 每个场景里的原始戒指目录；也兼容 raw/
     "polar_subdir": "polar", // 每个场景里的 Polar 目录；为空时只做原始信号 QC
-    "file_pattern": "心率2026*.csv", // 保留兼容字段；脚本实际按 .csv 扩展名发现原始文件
+    "file_pattern": "*.csv", // 保留兼容字段；脚本实际按 .csv 扩展名发现原始文件
     "polar_file_pattern": "*.CSV", // 保留兼容字段；脚本实际按 .csv 扩展名发现 Polar 文件
     "encoding": "utf-8-sig", // CSV 读取/写出编码
     "delimiter": ",", // CSV 分隔符
@@ -21,12 +21,12 @@
     "write_preprocessed_data": false // 是否写出 preprocess_data；多受试者建议关闭，避免同名 CSV 冲突
   },
   "windows": {
-    "window_sec": 5.0, // QC 窗口长度，秒
+    "window_sec": 8.0, // 与 HR v1.2 一致：8 秒窗
     "step_sec": 1.0 // QC 滑窗步长，秒
   },
   "trim": {
-    "start_s": 60.0, // QC 前裁掉开头多少秒；10 min 场景取中间 8 min
-    "end_s": 60.0 // QC 后裁掉结尾多少秒；短记录裁剪后不足 30 s 时自动不裁剪
+    "start_s": 0.0, // QC 前裁掉开头多少秒；10 min 场景取中间 8 min
+    "end_s": 0.0 // QC 后裁掉结尾多少秒；短记录裁剪后不足 30 s 时自动不裁剪
   },
   "quality": {
     "completeness_unusable_pct": 80.0, // 数据完整度低于此值判不可用
@@ -61,7 +61,13 @@
     "gait_frac_warn": 0.60, // 步态谐波匹配窗口比例告警阈值
     "hr_ratio_warn": 0.10, // HR 频带/主峰功率比告警阈值（真实运动场景适当放宽）
     "hr_snr_warn": 2.0, // HR 频带 SNR 告警阈值
-    "spectral_entropy_warn": 0.92 // 频谱熵告警阈值；越接近 1 频谱越平（0.92 更适合低幅/运动）
+    "spectral_entropy_warn": 0.92, // 频谱熵告警阈值；越接近 1 频谱越平（0.92 更适合低幅/运动）
+    "motion_threshold": 30.0, // 与 HR v1.2 的 ACC RMS 运动阈值一致
+    "hf_noise_ratio_warn": 0.25, // 4–10 Hz / 0.5–4 Hz 功率比；低运动窗口超过此值 -> 脉冲/高频杂波
+    "impulse_motion_max_mg": 60.0, // 只在该 ACC 能量以下窗口判脉冲干扰，覆盖 ACC 被尖峰抬高的静息记录
+    "impulse_spike_count_warn": 5.0, // 8 s 窗口内超过脉冲幅度 3 倍的尖峰数 >= 5 -> 脉冲窗口
+    "impulse_warn_frac": 0.20, // 含脉冲干扰的窗口比例 >= 20% -> 标记“脉冲干扰”
+    "impulse_fail_frac": 0.90 // 含脉冲干扰的窗口比例 >= 90% -> 信号 FAIL
   },
   "summary_checks": {
     "bad_window_frac_warn": 0.30, // 坏窗口比例告警阈值
@@ -81,6 +87,7 @@
     "min_duration_fail_s": 30.0, // 记录时长低于此值判硬件失败，秒
     "max_packet_loss_frac": 0.01, // 丢包比例告警阈值（1%）
     "packet_loss_fail_frac": 0.05, // 丢包比例失败阈值（5%）
+    "time_gap_threshold_s": 1.0, // 相邻样本间隔 <= 该值视为正常，仅统计 >1s 的严重缺口
     "max_nan_frac": 0.001, // PPG/ACC NaN 比例告警阈值（0.1%）
     "nan_fail_frac": 0.05, // PPG/ACC NaN 比例失败阈值（5%）
     "fs_warn_frac": 0.02, // 采样率偏差告警阈值（2%）

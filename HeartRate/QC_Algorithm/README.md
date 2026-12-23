@@ -1,16 +1,7 @@
-# HR_QC_Algorithm — 戒指 PPG 硬件 + 信号质量 QC
+# HR_QC_Algorithm v2 — 与 HR v1.2 同源的 PPG/ACC 质量检查
 
-这套脚本用于在运动心率算法训练/分析之前，批量检查戒指采集数据是否**硬件正常**、**PPG 信号是否足以做心率分析**，并把结果按受试者和场景汇总，直接回答：
+> v2 保留原有 QC 标签体系和判定原则，只重做**信号处理**与**特征提取**，使窗口级特征与 `hr_algorithm_v1.2` 使用同一套定义和命名，方便人工把 QC 结果和 HR 模型逐窗口对照。
 
-- 哪些戒指/受试者的数据可以直接用？
-- 哪些只是运动伪影/佩戴问题，需要复测？
-- 哪些是硬件异常或信号质量太差，需要换戒指/重新佩戴补采？
-- 甩动数据里的 ACC 是否接近/超过量程？
-- 没有 Polar 金标时，戒指数据本身是否仍然可用？
-
-核心原则：**硬件状态**和**信号质量**分开判断，避免把“走路运动伪影”误判成“戒指坏了”。
-
----
 
 ## 1. 输入目录结构
 
@@ -35,7 +26,7 @@
 
 ```text
 <root>/P01/2026-11-20_静息/raw/*.csv       # raw 作为 戒指 的别名
-<root>/P01/2026-11-20_静息/*.csv           # CSV 直接放在场景目录
+<root>/P01/2026-11-20_静息/*.csv           # 场景目录直接放 CSV/.dat/.bin（不需要“戒指”子目录）
 <root>/P01/静息.csv                         # 一个受试者只有一个场景
 <root>/P01/静息.csv
 <root>/P01/走路.csv                         # 受试者目录下直接放多个场景 CSV
@@ -43,6 +34,59 @@
 ```
 
 > 扁平结构（运动数据1120 那种 `人员/静息.csv`、`人员/走路.csv`、`人员/上下摆动.csv`）也支持，脚本会把每个 CSV 当成一个场景。
+
+### 直接拉取的 `.dat` / `.bin` 格式（无蓝牙）
+
+支持把 USB/本地拉取的原始包直接放进目录，例如：
+
+```text
+<root>/148心率试采/
+├── localfile[...]_BDED206B_9.txt.dat
+├── localfile[...]_BDED206B_9.txt.bin
+├── localfile[...]_EEF1206B_9.txt.dat
+└── localfile[...]_EEF1206B_9.txt.bin
+```
+
+- `.dat`：文本包，每行 `packnum:...;packseq:...;seq:...;unix:...;ppg:...;x:...;y:...;z:...;`
+- `.bin`：15 字节小端二进制包：`<B seq><I unix><I ppg><h x><h y><h z>`，与 `.dat` 内容一致；
+- 同名 `.dat` 和 `.bin` 同时存在时只处理一份，**优先 `.dat`**，没有 `.dat` 时读取 `.bin`；
+- 时间轴：首个 `unix` 秒 + 样本序号 × 10 ms（100 Hz）；
+- 场景名取文件名去掉 `.txt.dat` / `.txt.bin`；
+- `qc_summary.csv` 新增 `raw_format`（csv/dat/bin）和 `raw_file`（实际使用的原始文件名），方便确认实际使用的输入格式。
+
+> 如果文件名里没有“静息/走路/站立”等活动关键词，`scene_type_cn` 仍会显示“其他”。二进制格式本身不影响脉冲检测，但活动场景需要靠命名或采集记录来对应。
+
+### 把 `.dat` / `.bin` 转成中间 CSV
+
+如果希望先落盘成标准 CSV、再喂给 QC：
+
+```powershell
+cd E:\PycharmProjects\ActivityHeartRate\HR_QC_Algorithm_v2
+D:\anaconda3\envs\env_py311\python.exe -X utf8 convert_packed.py ^
+  --root "E:\PycharmProjects\ActivityHeartRate\data\1215试采\148心率试采" ^
+  --out "E:\PycharmProjects\ActivityHeartRate\data\1215试采\148心率试采_csv" ^
+  --overwrite
+```
+
+输出 CSV 列：
+
+```text
+time, time_s, green, accX, accY, accZ, source_format
+```
+
+- `time`：epoch 毫秒；
+- `time_s`：相对第一帧的秒数；
+- `source_format`：`dat` / `bin`。
+
+然后用 CSV 目录跑 QC：
+
+```powershell
+D:\anaconda3\envs\env_py311\python.exe -X utf8 run_qc.py ^
+  --root "E:\PycharmProjects\ActivityHeartRate\data\1215试采\148心率试采_csv" ^
+  --out "E:\PycharmProjects\ActivityHeartRate\data\1215试采\148心率试采_csv_QC"
+```
+
+同一条记录直接读 `.dat` 和读中间 CSV，QC 指标应完全一致；1215 试采已验证 `n_windows`、`sample_tag`、`verdict`、`qc_score` 一致。
 
 原始戒指 CSV 至少需要这些列：
 
@@ -98,35 +142,160 @@ python -X utf8 run_qc.py --no-plots
 ```text
 qc_out/
 ├── qc_report.md                 # 中文报告：顶部直接列出可用/需关注/不可用的具体记录
-├── qc_summary.csv               # 每条场景记录一行（全部指标）
+├── qc_summary.csv               # 每条场景记录一行（去重后的指标，含戒指/Polar 各自时长）
 ├── qc_subject_summary.csv       # 每个受试者一行（静息/走路/甩动汇总）
 ├── qc_summary.json              # 结构化结果，便于二次分析
 ├── qc_summary.xlsx              # Excel：records / subjects / hardware / signal
+├── qc_feature_manifest.csv      # 每列特征来源：HR_v1.2_shared / QC_v2
 ├── qc_windows/
-│   └── record_<受试者>__<场景>_windows.csv   # 5 s 窗口的逐窗指标
+│   └── record_<受试者>__<场景>_windows.csv   # 8 s 窗口：HR v1.2 共享特征 + QC 专用指标
 └── qc_plots/
-    ├── record_<受试者>__<场景>_overview.png  # 8 面板概览
-    ├── record_<受试者>__<场景>_spectrogram.png
+    ├── record_<受试者>__<场景>_overview.png  # 8 面板概览（左列完整原始信号，不生成时频图）
+    ├── record_<受试者>__<场景>_timestamp.png # 时间戳完整性：Δt + 累计丢失时间
     ├── dataset_summary.png                    # 数据集 4 面板汇总
     └── subject_<受试者>_summary.png           # 每个受试者的场景得分/窗口可用性
 ```
 
 文件名里的 `/`、`:` 等非法字符会被替换成 `_`，因此 `P01 / 2026-11-20_静息` 会变成 `P01__2026-11-20_静息`。
 
-### 8 面板 overview 图
+### 文件时长与去重列
 
-与图 1 格式一致：
+每张 overview 的标题和 QC 表格以**时间戳跨度（时间戳图中的时长）**为主：`ring_file_duration_s` = 时间跨度；`ring_qc_duration_s` = 裁剪后 QC 段时间跨度；`ring_actual_duration_s` = 有效采样覆盖时长（样本数 / 采样率）；`time_missing_total_s` = `ring_file_duration_s - ring_actual_duration_s`（含所有缺口）。`polar_file_duration_s` 是 Polar 文件总时长，没有 Polar 时为空/`—`。
 
-1. raw green 全段
-2. raw green 放大（默认第 60 s 后取 20 s）
-3. 0.5–8.0 Hz 带通放大（默认第 60 s 后取 20 s）
-4. 0.8–2.5 Hz 带通放大 + 峰标记（默认第 60 s 后取 20 s）
-5. Spectrum（raw / 0.5–8 Hz / 0.8–2.5 Hz / FFT HR）
-6. ACC magnitude
-7. Polar HR（没有 Polar 时显示 `no Polar file`）
-8. 0.8–2.5 Hz 全段
+`qc_summary.csv` 去掉了重复或派生的旧列，例如 `duration_s`、`conclusion`、`status`、`core_file_status`、`file_status`、`usable`/`usable_for_hr`、`score`、`folder`、`source_file`、`reasons`/`warnings`、`signal_notes` 等；硬件持续时间检查改用戒指原始文件时长，避免把裁剪后的 QC 段误判为文件过短。
 
-> 放大窗口不取开头，避免起始瞬态影响判断。记录长度 ≥80 s 时固定从第 60 s 开始；不足 80 s 时取最后 20 s。
+### QC 段时长与裁剪
+
+`ring_qc_duration_s` 和 `ring_file_duration_s` 的差值来自 `qc_config.json` 的 `trim`：
+
+```jsonc
+"trim": {
+  "start_s": 60.0,   // QC 前裁掉开头 60 秒
+  "end_s": 60.0      // QC 后裁掉结尾 60 秒
+}
+```
+
+即按**时间戳实际时间轴**去掉开头/结尾各 1 分钟（不是按样本序号估算），不是丢包；裁剪后会重新计算窗口/特征、时间丢失指标和画图。裁剪后实际时间跨度不足 30 s 时自动不裁剪；配置设为 `0/0` 则不裁剪，两列相等。overview 和 timestamp 图都只画裁剪后的 QC 段。
+
+### 时间戳完整性与丢数据
+
+对 `.dat/.bin` 会检查每行样本序号 `seq`（mod 256）和 `packseq` 的跳变，对 CSV 检查相邻时间戳间隔；在 `qc_summary.csv` / 报告第 3 节输出（均针对裁剪后的 QC 段）：
+
+- `missing_samples`：估计缺失样本数
+- `time_loss_s`：估计丢失时长（秒）
+- `time_loss_frac`：丢失比例
+- `time_gap_count`：缺口次数
+- `time_gap_max_s`：最大单次缺口（秒）
+
+每条记录额外生成 `record_<受试者>__<场景>_timestamp.png`，样式与睡眠 QC 一致：
+
+- 上图：原始时间戳顺序（elapsed time vs sample index，正常应近似直线）；
+- 下图：相邻样本时间间隔 Δ seconds vs 本地时钟时间（log 纵轴），仅 >1 s 的间隔标红。
+
+时间判定口径：`hardware.time_gap_threshold_s` 默认 `1.0` s，相邻样本间隔 ≤1 s 视为正常、不计入丢失；只有 >1 s 才计入 `time_loss_s` / `time_loss_frac` / `time_gap_count`，并参与硬件判定（丢失 >1% 告警、>5% 失败）。`time_short_gap_count` 单独记录 ≤1 s 的小间隔次数供参考。
+
+## 脉冲/高频杂波检测（新增）
+
+原始 PPG 在静息/玩手机时如果叠加脉冲、方波或高频干扰，会表现为：
+
+- 4–10 Hz 能量相对 0.5–4 Hz 异常升高；
+- 波形出现窄尖峰或阶梯状边缘；
+- 正常静息波形应接近平滑脉冲，不应有密集尖峰。
+
+v2 在每个 8 秒窗口计算：
+
+```text
+hf_noise_ratio = P(4–10 Hz) / P(0.5–4 Hz)
+spike_count = 0.5 s 中值滤波残差中，幅值 > 3×脉冲 IQR 的尖峰个数
+flag_impulse =
+    ACC 能量 <= 60 mg 且
+    (hf_noise_ratio >= 0.25 或 spike_count >= 5)
+```
+
+窗口 CSV 新增列：
+
+```text
+hf_noise_ratio
+spike_count
+flag_impulse
+```
+
+文件级汇总新增：
+
+```text
+hf_noise_ratio_median
+hf_noise_ratio_p90
+spike_count_median
+impulse_frac          # 被标记窗口比例
+impulse_window_count
+```
+
+判定：
+
+- `impulse_frac >= 20%`：`sample_tag` 增加 `脉冲干扰`，`sample_weight=0.30`，结论至少“可用（需关注）”；
+- `impulse_frac >= 90%`：信号判 FAIL，结论“不可用”；
+- 20% 以下：不改变文件级标签，但 `qc_windows` 里对应窗口 `flag_impulse=1`，仍可人工定位“前面 OK、后面变差”的片段。
+
+用你给的两个静息例子验证：
+
+| 记录 | impulse_frac | 结果 |
+|---|---:|---|
+| XZF 2026-12-02 静息（整体 OK） | 11% | 可用，不下“脉冲干扰”文件标签 |
+| LCY 2026-11-30 静息（明显尖峰） | 44% | 可用（需关注），标签“脉冲干扰” |
+| WP 2026-12-09 154207（图4，偶尔干扰） | 17% | 可用，不标文件级 |
+| WXM 2026-12-09 152811（图5，干扰多） | 34% | 可用（需关注），标签“脉冲干扰” |
+| XZF 2026-12-07 静息（高频很强） | 100% | 不可用 |
+
+阈值都在 `qc_config.json` 的 `window_checks` 中：
+
+```jsonc
+"hf_noise_ratio_warn": 0.25,
+"impulse_motion_max_mg": 60.0,
+"impulse_spike_count_warn": 5.0,
+"impulse_warn_frac": 0.20,
+"impulse_fail_frac": 0.90
+```
+
+## 场景类型映射（`scene_type_cn`）
+
+v2 会先去掉场景名前面的日期，再做精确映射，因此 `qc_summary.csv` 的 `scene_type_cn` 是具体场景：
+
+| 目录场景名 | scene_type | scene_type_cn |
+|---|---|---|
+| 静息 | rest | 静息 |
+| 站立 | stand | 站立 |
+| 玩手机 | phone | 玩手机 |
+| 正常走 | walk | 正常走 |
+| 快走 | fast_walk | 快走 |
+| 上下楼梯 | stairs | 上下楼梯 |
+| 慢跑 | jog | 慢跑 |
+| 跑后恢复 | recovery | 跑后恢复 |
+| 甩动 / 甩手 / 上下摆动 | shake | 甩动 |
+| 无法识别 | other | 其他 |
+
+> 如果目录/文件名只有 `心率20261209_145328` 这种时间戳，没有“静息/站立/走/跑”等活动关键词，`scene_type_cn` 只能写“其他”。脉冲检测仍会基于信号本身工作，但无法自动判断这是静息还是活动场景；建议采集时把活动写进目录名。
+
+### 8 面板 overview 图（2 列布局）
+
+左列是原始信号，同一时间轴，方便纵向对比偏移/噪声：
+
+1. raw PPG 全段
+2. ACC X 原始数据
+3. ACC Y 原始数据
+4. ACC Z 原始数据
+
+右列是放大、滤波和金标：
+
+5. raw PPG 放大（默认第 60 s 后取 20 s）
+6. filtered PPG 放大（0.4–5 Hz + 0.55–3.5 Hz，带 HR 峰标记）
+7. Polar HR 金标（没有 Polar 时显示 `no Polar file`）
+8. Spectrum（raw / 0.4–5 Hz / 0.55–3.5 Hz / FFT HR）
+
+> 左列和右列都使用按 `trim` 时间戳裁剪后的 QC 段；不裁剪时即完整原始文件。若需要看时间戳是否连续，看 `record_..._timestamp.png`（同样只展示 QC 段）。
+
+> 所有子图标题带当前结论与 `sample_tag`（如 `[运动伪影]`、`[脉冲干扰]`）。放大窗口不取开头，避免起始瞬态影响判断；记录长度 ≥80 s 时固定从第 60 s 开始，不足 80 s 时取最后 20 s。
+>
+> v2 只生成 overview 概览图和数据集/受试者汇总图，不再生成 `*_spectrogram.png` 时频图；重跑时会自动清理旧版本遗留的时频图。
 
 ---
 
@@ -220,13 +389,14 @@ qc_out/
 | 运动伪影 | PPG-ACC 相干高/步态污染 | 0.75 |
 | 低幅 | AC/DC 偏低或 PPG 质量偏低 | 0.65 |
 | 运动伪影+HR弱可观测 | 运动伪影 + HR 可观测性低 | 0.55 |
+| 脉冲干扰 | 静息段存在脉冲/高频加性杂波（窗口比例 ≥20%） | 0.30 |
 | 不可用 | 硬件/信号严重不足 | 0.00 |
 
-受试者级汇总优先看**静息 + 走路**：
+受试者级汇总优先看**静息 + 全部活动场景**：
 
-- 静息/走路任一不可用 → `不可用 / 需补采`
+- 静息/活动任一不可用 → `不可用 / 需补采`
 - 只有甩动不可用 → `可用（ACC 异常）`，确认量程或减幅复测
-- 静息/走路有告警 → `可用（需关注）`
+- 静息/活动有告警 → `可用（需关注）`
 - 全部通过 → `可用`
 
 ---
@@ -311,14 +481,16 @@ python -X utf8 run_qc.py --config qc_config.json
 
 ```bash
 python -X utf8 run_qc.py ^
-  --root "E:\PycharmProjects\ActivityHeartRate\data\148心率采集-试采\运动数据1120" ^
-  --out "E:\PycharmProjects\ActivityHeartRate\HR_QC_Algorithm\qc_out_1120"
+  --root "E:\PycharmProjects\ActivityHeartRate\data\148正式采集数据" ^
+  --out "E:\PycharmProjects\ActivityHeartRate\HR_QC_Algorithm_v2\qc_out"
 ```
 
 ---
 
 ## 7. 和旧 QC 的关系
 
+- v2 的 `qc_features_v2.py` 直接来自 `hr_algorithm_v1.2/hr_common/features_v12.py`，共享 32 个特征的信号处理和命名。
+- v2 把窗口从 5 秒改为 8 秒，并把 PPG 滤波改为 v1.2 的双频带；QC 判定标签和权重规则保持不变。
 - `qc_core.py` 复用旧 `QC_Algorithm/hr_data_qc.py` 的底层能力：时间戳归一化、`load_raw`、`load_polar`、`window_metrics`、`check_record`、8 面板绘图。
 - 新入口 `run_qc.py` 负责：
   - 多受试者/多场景目录发现；

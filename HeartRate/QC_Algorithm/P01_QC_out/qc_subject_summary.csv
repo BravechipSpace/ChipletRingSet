@@ -1,0 +1,2 @@
+﻿subject,n_scenes,n_usable,n_watch,n_unusable,n_missing_polar,missing_polar_scenes,rest_verdict,walk_verdict,activity_verdict,shake_verdict,rest_action,walk_action,activity_action,shake_action,subject_verdict,usable_for_hr,recommendation,mean_qc_score,mean_hardware_score,mean_signal_score,scenes
+P01,8,6,2,0,0,,可用,可用,可用（需关注）,—,,,复测/关注,,可用（需关注）,是,可用；运动困难样本建议训练降权，必要时复测,96.45049421028119,100.0,93.54635310960217,2026_12_17_静息、2026_12_17_站立、2026_12_17_玩手机、2026_12_17_正常走、2026-12-21_快走、2026-12-21_爬楼梯、2026-12-21_慢跑、2026-12-21_跑后恢复

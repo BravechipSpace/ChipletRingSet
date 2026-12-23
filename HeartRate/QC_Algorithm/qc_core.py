@@ -21,7 +21,7 @@
     qc_out/qc_report.md            易读的报告
     qc_out/qc_dataset_summary.png  数据集级别的汇总图
     qc_out/qc_windows/*.csv        每条记录按秒统计的 QC 指标
-    qc_out/qc_plots/*.png          每条记录的概览图／频谱图
+    qc_out/qc_plots/*.png          每条记录的概览图 + 时间戳图 + 汇总图（不生成时频图）
     qc_out/preprocess_data/raw/    预处理后的原始戒指 CSV
     qc_out/preprocess_data/polar/  预处理后的 Polar CSV（有 Polar 时）
 
@@ -47,7 +47,10 @@ import glob
 import json
 import os
 import re
+import struct
 import sys
+import tempfile
+from pathlib import Path
 import time
 import warnings
 from dataclasses import dataclass, field, asdict
@@ -67,6 +70,14 @@ matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu S
 matplotlib.rcParams["axes.unicode_minus"] = False
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+# v1.2 HR 算法使用的同源信号处理与特征提取。
+# QC 的判定标签不变，但共享特征与 HR 算法保持同样的定义和命名。
+from qc_features_v2 import (  # noqa: E402
+    FEATURE_NAMES as HRV12_FEATURE_NAMES,
+    extract_features as extract_hrv12_features,
+    prepare_signals as prepare_hrv12_signals,
+)
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -229,6 +240,7 @@ class QCConfig:
     max_abs_offset_s: float = 120.0
     max_clock_jump_s: float = 0.40
     max_missing_packet_frac: float = 0.01
+    time_gap_threshold_s: float = 1.0
     fs_tolerance_frac: float = 0.10
 
     # ---- 窗口级阈值 ----
@@ -242,6 +254,13 @@ class QCConfig:
     hr_ratio_warn: float = 0.20
     hr_snr_warn: float = 2.0
     spec_entropy_warn: float = 0.88
+    motion_threshold: float = 30.0
+    # 原始 PPG 高频/脉冲型杂波检测
+    hf_noise_ratio_warn: float = 0.25
+    impulse_motion_max_mg: float = 60.0
+    impulse_spike_count_warn: float = 5.0
+    impulse_warn_frac: float = 0.20
+    impulse_fail_frac: float = 0.90
 
     # ---- 文件级汇总阈值 ----
     bad_window_frac_warn: float = 0.25
@@ -385,7 +404,9 @@ def apply_config_file(cfg: QCConfig, data: Dict[str, Any], config_dir: str) -> N
     for field_name in (
         "acdc_min", "flat_frac_max", "acc_std_min_mg", "acc_std_max_mg",
         "coh_max_warn", "cohat_warn", "gait_frac_warn", "hr_ratio_warn",
-        "hr_snr_warn", "spec_entropy_warn",
+        "hr_snr_warn", "spec_entropy_warn", "motion_threshold",
+        "hf_noise_ratio_warn", "impulse_motion_max_mg",
+        "impulse_spike_count_warn", "impulse_warn_frac", "impulse_fail_frac",
     ):
         val = g(f"window_checks.{field_name}", None)
         if val is None and field_name == "spec_entropy_warn":
@@ -452,6 +473,7 @@ class RawData:
     temp_col: Optional[str] = None
     issues: List[Dict[str, Any]] = field(default_factory=list)
     stats: Dict[str, Any] = field(default_factory=dict)
+    timestamp_diag: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -658,8 +680,313 @@ def firmware_precheck(path, cfg):
                  quality_level=1) for _, name, (lo, hi, unit) in columns]
 
 
+def _empty_time_audit_diag(kind: str = "") -> Dict[str, Any]:
+    return dict(
+        kind=kind,
+        t_step_s=np.array([], dtype=np.float64),
+        dt_ms=np.array([], dtype=np.float64),
+        gap_mask=np.array([], dtype=bool),
+        t_cum_s=np.array([], dtype=np.float64),
+        cum_lost_s=np.array([], dtype=np.float64),
+        base_dt_ms=np.nan,
+        gap_threshold_ms=np.nan,
+    )
+
+
+def _time_audit_from_csv_times(t_ms: np.ndarray, nominal_fs: float,
+                               gap_threshold_s: float = 1.0
+                               ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """按实际 CSV 时间戳估计缺失时间；仅把相邻间隔 > gap_threshold_s 视为缺口。"""
+    t = np.asarray(t_ms, dtype=np.float64)
+    n = len(t)
+    fs = float(nominal_fs or 100.0)
+    thr_s = max(0.0, float(gap_threshold_s if gap_threshold_s is not None else 1.0))
+    if n < 2:
+        return (dict(missing_samples=0, time_loss_s=0.0, time_loss_frac=0.0,
+                     time_gap_count=0, time_short_gap_count=0,
+                     time_gap_max_s=0.0),
+                _empty_time_audit_diag("csv"))
+    rel_s = (t - t[0]) / 1000.0
+    dt_ms = np.diff(t)
+    pos = dt_ms[np.isfinite(dt_ms) & (dt_ms > 0)]
+    base_ms = float(np.median(pos)) if pos.size else 1000.0 / fs
+    base_s = base_ms / 1000.0
+    dt_s = dt_ms / 1000.0
+    pos_mask = np.isfinite(dt_s) & (dt_s > 0)
+    gap_mask = pos_mask & (dt_s > thr_s)
+    short_mask = pos_mask & (dt_s > max(base_s * 1.5, base_s + 1e-6)) & (~gap_mask)
+    extra_s = np.where(gap_mask, dt_s - base_s, 0.0)
+    time_loss_s = float(np.sum(extra_s))
+    gap_count = int(np.sum(gap_mask))
+    short_gap_count = int(np.sum(short_mask))
+    max_gap_s = float(np.max(dt_s[gap_mask] - base_s)) if gap_count else 0.0
+    missing_samples = int(round(time_loss_s * fs))
+    time_loss_frac = missing_samples / max(1.0, n + missing_samples)
+    stats = dict(
+        missing_samples=missing_samples,
+        time_loss_s=time_loss_s,
+        time_loss_frac=time_loss_frac,
+        time_gap_count=gap_count,
+        time_short_gap_count=short_gap_count,
+        time_gap_max_s=max_gap_s,
+        timestamp_span_s=float((t[-1] - t[0] + base_ms) / 1000.0)
+        if np.isfinite(t[-1]) and np.isfinite(t[0]) else None,
+    )
+    dt_plot = dt_ms.astype(np.float64, copy=True)
+    dt_plot[~(dt_plot > 0)] = np.nan
+    cum_lost_s = np.r_[0.0, np.cumsum(extra_s)]
+    diag = dict(
+        kind="csv",
+        t_step_s=rel_s[1:],
+        dt_ms=dt_plot,
+        gap_mask=gap_mask,
+        t_cum_s=rel_s,
+        cum_lost_s=cum_lost_s,
+        base_dt_ms=base_ms,
+        gap_threshold_ms=thr_s * 1000.0,
+        gap_threshold_s=thr_s,
+        short_gap_count=short_gap_count,
+        duplicate_or_zero_steps=int(np.sum(np.isfinite(dt_ms) & (dt_ms <= 0))),
+    )
+    return stats, diag
+
+
+def _time_audit_from_packed(df: pd.DataFrame, nominal_fs: float,
+                            gap_threshold_s: float = 1.0
+                            ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """按 .dat/.bin 每行的 seq（mod 256 样本序号）估计缺失；仅 >gap_threshold_s 计为缺口。"""
+    fs = float(nominal_fs or 100.0)
+    thr_s = max(0.0, float(gap_threshold_s if gap_threshold_s is not None else 1.0))
+    if "_seq" not in df.columns or len(df) < 2:
+        return (dict(missing_samples=0, time_loss_s=0.0, time_loss_frac=0.0,
+                     time_gap_count=0, time_short_gap_count=0,
+                     time_gap_max_s=0.0),
+                _empty_time_audit_diag("packed"))
+    seq = pd.to_numeric(df["_seq"], errors="coerce").to_numpy(dtype=np.float64)
+    n = len(seq)
+    dseq = np.mod(np.diff(seq), 256.0)
+    # 正常相邻样本 seq +1；2..127 表示中间缺了 dseq-1 个样本。
+    missing_mask = (dseq > 1.0) & (dseq < 128.0)
+    steps = np.ones(n - 1, dtype=np.float64)
+    steps[missing_mask] = dseq[missing_mask]
+    dt_s = steps / fs
+    gap_mask = missing_mask & (dt_s > thr_s)
+    short_mask = missing_mask & (~gap_mask)
+    lost_steps = np.where(gap_mask, steps - 1.0, 0.0)
+    missing_samples = int(round(float(np.sum(lost_steps))))
+    time_loss_s = missing_samples / fs
+    time_loss_frac = missing_samples / max(1.0, n + missing_samples)
+    gap_count = int(np.sum(gap_mask))
+    short_gap_count = int(np.sum(short_mask))
+    max_gap_s = float(np.max(lost_steps) / fs) if gap_count else 0.0
+    pos = np.r_[0.0, np.cumsum(steps)]
+    t_rel_s = pos / fs
+    dt_ms = dt_s * 1000.0
+    cum_lost_s = np.r_[0.0, np.cumsum(lost_steps)] / fs
+    stats = dict(
+        missing_samples=missing_samples,
+        time_loss_s=time_loss_s,
+        time_loss_frac=time_loss_frac,
+        time_gap_count=gap_count,
+        time_short_gap_count=short_gap_count,
+        time_gap_max_s=max_gap_s,
+        timestamp_span_s=float((float(pos[-1]) + 1.0) / fs)
+        if len(pos) else None,
+    )
+    if "_packseq" in df.columns:
+        ps = pd.to_numeric(df["_packseq"], errors="coerce").to_numpy(dtype=np.float64)
+        if len(ps) == n:
+            dps = np.diff(ps)
+            miss_pkt = float(np.nansum(np.where(dps > 1, dps - 1, 0)))
+            seen_pkts = len(np.unique(ps[np.isfinite(ps)]))
+            stats["missing_packets"] = int(round(miss_pkt))
+            stats["missing_packet_frac"] = float(miss_pkt / max(1.0, seen_pkts + miss_pkt))
+    diag = dict(
+        kind="packed",
+        t_step_s=t_rel_s[1:],
+        dt_ms=dt_ms,
+        gap_mask=gap_mask,
+        t_cum_s=t_rel_s,
+        cum_lost_s=cum_lost_s,
+        base_dt_ms=1000.0 / fs,
+        gap_threshold_ms=thr_s * 1000.0,
+        gap_threshold_s=thr_s,
+        short_gap_count=short_gap_count,
+        duplicate_seq_steps=int(np.sum(dseq == 0)),
+        ambiguous_seq_steps=int(np.sum(dseq >= 128.0)),
+    )
+    return stats, diag
+
+
+def slice_timestamp_audit(diag: Optional[Dict[str, Any]], i0: int, i1: int,
+                          fs: float, gap_threshold_s: float = 1.0
+                          ) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[float]]:
+    """按行切片 [i0:i1] 重新计算时间戳丢失指标，并生成切片后的画图 diag。"""
+    fs = float(fs or 100.0)
+    thr_s = max(0.0, float(gap_threshold_s if gap_threshold_s is not None else 1.0))
+    diag = diag or {}
+    t_cum = np.asarray(diag.get("t_cum_s", []), dtype=np.float64)
+    n_all = len(t_cum)
+    if n_all == 0 or i1 <= i0 or i1 > n_all:
+        return {}, {}, None
+    t_seg = t_cum[i0:i1] - t_cum[i0]
+    n = len(t_seg)
+    base_ms = diag.get("base_dt_ms", 1000.0 / fs)
+    try:
+        base_ms = float(base_ms)
+    except (TypeError, ValueError):
+        base_ms = 1000.0 / fs
+    if not np.isfinite(base_ms) or base_ms <= 0:
+        base_ms = 1000.0 / fs
+    dt_full = diag.get("dt_ms")
+    if dt_full is not None and len(dt_full) >= max(0, i1 - 1):
+        dt_ms_seg = np.asarray(dt_full[i0:i1 - 1], dtype=np.float64)
+    elif n > 1:
+        dt_ms_seg = np.diff(t_seg) * 1000.0
+    else:
+        dt_ms_seg = np.array([], dtype=np.float64)
+    base_s = base_ms / 1000.0
+    dt_s = dt_ms_seg / 1000.0
+    pos_mask = np.isfinite(dt_s) & (dt_s > 0)
+    gap_mask = pos_mask & (dt_s > thr_s)
+    short_mask = pos_mask & (dt_s > max(base_s * 1.5, base_s + 1e-6)) & (~gap_mask)
+    extra_s = np.where(gap_mask, dt_s - base_s, 0.0)
+    time_loss_s = float(np.sum(extra_s))
+    gap_count = int(np.sum(gap_mask))
+    short_count = int(np.sum(short_mask))
+    max_gap_s = float(np.max(dt_s[gap_mask] - base_s)) if gap_count else 0.0
+    missing_samples = int(round(time_loss_s * fs))
+    time_loss_frac = missing_samples / max(1.0, n + missing_samples)
+    qc_span = float(t_seg[-1] + 1.0 / fs)
+    stats = dict(
+        missing_samples=missing_samples,
+        time_loss_s=time_loss_s,
+        time_loss_frac=time_loss_frac,
+        time_gap_count=gap_count,
+        time_short_gap_count=short_count,
+        time_gap_max_s=max_gap_s,
+        timestamp_span_s=qc_span,
+    )
+    cum_lost_s = np.r_[0.0, np.cumsum(extra_s)]
+    diag_seg = dict(
+        kind=diag.get("kind", ""),
+        t_step_s=t_seg[1:],
+        dt_ms=dt_ms_seg.copy(),
+        gap_mask=gap_mask.copy(),
+        t_cum_s=t_seg,
+        cum_lost_s=cum_lost_s,
+        base_dt_ms=base_ms,
+        gap_threshold_ms=thr_s * 1000.0,
+        gap_threshold_s=thr_s,
+        short_gap_count=short_count,
+    )
+    return stats, diag_seg, qc_span
+
+
+def _packed_frame_to_raw(df: pd.DataFrame, source: str,
+                         raw_format: str, cfg: QCConfig) -> RawData:
+    """把 .dat/.bin 解出的包数据转成临时 CSV，复用现有 CSV 读取/质检逻辑。"""
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", suffix=".csv", delete=False, encoding="utf-8", newline="",
+    )
+    try:
+        with tmp as fh:
+            df.to_csv(fh, index=False)
+        raw = load_raw(tmp.name, cfg)
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+    raw.path = source
+    raw.stats["raw_format"] = raw_format
+    raw.stats["source_file"] = os.path.basename(source)
+    # 用包内 seq/unix 重新计算时间丢失；临时 CSV 的连续时间网格会掩盖缺口。
+    # 注意：load_raw 会丢弃末尾不足一个 packet 的行，audit 必须与 raw 实际保留的样本行对齐。
+    try:
+        used = len(raw.green)
+    except Exception:
+        used = len(df)
+    df_used = df.iloc[:used] if used < len(df) else df
+    audit_stats, audit_diag = _time_audit_from_packed(
+        df_used, cfg.nominal_fs,
+        gap_threshold_s=float(getattr(cfg, "time_gap_threshold_s", 1.0)))
+    raw.stats.update(audit_stats)
+    raw.timestamp_diag = audit_diag
+    return raw
+
+
+def _parse_dat_file(path: str) -> pd.DataFrame:
+    """解析 localfile[...].txt.dat 的 key:value 文本包。"""
+    rows = []
+    with open(path, "r", encoding="utf-8-sig", errors="ignore") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or "ppg:" not in line:
+                continue
+            fields = {}
+            for part in line.strip(";").split(";"):
+                if ":" in part:
+                    key, value = part.split(":", 1)
+                    fields[key.strip()] = value.strip()
+            try:
+                rows.append((
+                    int(float(fields.get("packseq", 0))),
+                    int(float(fields.get("seq", 0))),
+                    int(float(fields["unix"])),
+                    int(float(fields["ppg"])),
+                    int(float(fields.get("x", 0))),
+                    int(float(fields.get("y", 0))),
+                    int(float(fields.get("z", 0))),
+                ))
+            except Exception:
+                continue
+    if not rows:
+        raise ValueError(f".dat 中没有可解析的 PPG 包：{path}")
+    n = len(rows)
+    unix0 = float(rows[0][2])
+    t_ms = unix0 * 1000.0 + np.arange(n, dtype=np.float64) * 10.0
+    return pd.DataFrame({
+        "time": t_ms,
+        "green": [r[3] for r in rows],
+        "accX": [r[4] for r in rows],
+        "accY": [r[5] for r in rows],
+        "accZ": [r[6] for r in rows],
+        "_packseq": [r[0] for r in rows],
+        "_seq": [r[1] for r in rows],
+        "_unix": [r[2] for r in rows],
+    })
+
+
+def _parse_bin_file(path: str) -> pd.DataFrame:
+    """解析 15-byte 二进制包：<B seq><I unix><I ppg><h x><h y><h z>。"""
+    data = Path(path).read_bytes()
+    if len(data) % 15 != 0:
+        raise ValueError(f".bin 大小不是 15 字节整数倍：{len(data)}")
+    rows = list(struct.iter_unpack("<BIIhhh", data))
+    if not rows:
+        raise ValueError(f".bin 为空：{path}")
+    n = len(rows)
+    unix0 = float(rows[0][1])
+    t_ms = unix0 * 1000.0 + np.arange(n, dtype=np.float64) * 10.0
+    return pd.DataFrame({
+        "time": t_ms,
+        "green": [r[2] for r in rows],
+        "accX": [r[3] for r in rows],
+        "accY": [r[4] for r in rows],
+        "accZ": [r[5] for r in rows],
+        "_seq": [r[0] for r in rows],
+        "_unix": [r[1] for r in rows],
+    })
+
+
 def load_raw(path: str, cfg: QCConfig) -> RawData:
-    # 读取并检查一个原始 CSV 文件。
+    # 读取并检查一个原始记录。CSV 走原逻辑；.dat/.bin 先解析成同列临时 CSV。
+    suffix = os.path.splitext(str(path))[1].lower()
+    if suffix in (".dat", ".bin"):
+        df = _parse_dat_file(path) if suffix == ".dat" else _parse_bin_file(path)
+        return _packed_frame_to_raw(df, str(path), suffix.lstrip("."), cfg)
+
     issues: List[Dict[str, Any]] = []
     df = pd.read_csv(path, encoding=cfg.encoding, sep=cfg.delimiter)
     ppg_col = cfg.ppg_channels[0] if cfg.ppg_channels else "green"
@@ -713,6 +1040,9 @@ def load_raw(path: str, cfg: QCConfig) -> RawData:
                            msg=f"{n_bad_time}/{used} 个时间戳不是数值，已用相邻值填充"))
     t_numeric = t_series.ffill().bfill().fillna(0.0).values.astype(np.float64)
     t_full, time_format_input = normalize_time_values(t_numeric, cfg, issues)
+    csv_audit_stats, csv_audit_diag = _time_audit_from_csv_times(
+        t_full, cfg.nominal_fs,
+        gap_threshold_s=float(getattr(cfg, "time_gap_threshold_s", 1.0)))
     finite_t = t_full[np.isfinite(t_full)]
     if finite_t.size == 0:
         raise ValueError("时间戳归一化后没有有效值")
@@ -890,6 +1220,7 @@ def load_raw(path: str, cfg: QCConfig) -> RawData:
         temp_mean=finite(np.nanmean(temp)) if temp is not None and np.isfinite(temp).any() else None,
         temp_std=finite(np.nanstd(temp)) if temp is not None and np.isfinite(temp).any() else None,
     )
+    stats.update(csv_audit_stats)
 
     # 检查实测采样率与厂家标称值是否相符
     if cfg.nominal_fs > 0:
@@ -919,6 +1250,7 @@ def load_raw(path: str, cfg: QCConfig) -> RawData:
         time_format_input=time_format_input, time_format_used="unix_milliseconds",
         time_normalized=bool(time_normalized), preprocessed_path=preprocessed_path,
         temp=temp, temp_col=temp_col, issues=issues, stats=stats,
+        timestamp_diag=csv_audit_diag,
     )
 
 
@@ -1271,9 +1603,16 @@ def window_metrics(raw: RawData, polar: Optional[PolarData],
             acc[:, k] = np.interp(idx, idx[good], v[good]) if good.any() else np.zeros_like(v)
 
     lo, hi = cfg.band_lo_hz, cfg.band_hi_hz
-    green_bp = _bandpass(green, fs, lo, hi)
+
+    # 与 HR v1.2 完全同源的预处理：
+    #   PPG 形态带 0.4–5 Hz，HR 带 0.55–3.5 Hz，ACC 0.25–10 Hz。
+    # QC 指标仍用原来的 0.5–4 Hz ACC 带，避免改变既有标签阈值。
+    ppg_morph, ppg_hr, acc_f = prepare_hrv12_signals(green, acc, fs)
+    green_bp = ppg_hr
     acc_mag = np.linalg.norm(acc, axis=1)
     acc_bp = _bandpass(acc_mag, fs, lo, hi)
+    acc_mag_f = np.linalg.norm(acc_f, axis=1)
+    motion_threshold = float(getattr(cfg, "motion_threshold", 30.0))
 
     # 将 Polar 相对时间映射到 Unix 时间轴
     pol_t_epoch = None
@@ -1287,8 +1626,10 @@ def window_metrics(raw: RawData, polar: Optional[PolarData],
     for s in range(0, len(green) - n + 1, step):
         seg_raw = green[s:s + n]
         seg_bp = green_bp[s:s + n]
+        seg_morph = ppg_morph[s:s + n]
         seg_acc = acc[s:s + n]
         seg_acc_bp = acc_bp[s:s + n]
+        seg_acc_f = acc_f[s:s + n]
 
         t_start = raw_t0_epoch + s / fs
         t_center = t_start + (n / 2.0) / fs
@@ -1314,9 +1655,39 @@ def window_metrics(raw: RawData, polar: Optional[PolarData],
         pnorm = Pb / (Pb.sum() + EPS)
         entropy = float(-np.sum(pnorm * np.log(pnorm + 1e-12)) / np.log(len(pnorm)))
 
+        # 原始 PPG 高频/脉冲型杂波：4–10 Hz 功率 / 0.5–4 Hz 功率。
+        # 正常静息 PPG 的该比值通常 <0.15；脉冲/方波/高频加性干扰会明显升高。
+        fr, Pr = _spectrum(seg_raw, fs)
+        p_low = float(Pr[(fr >= 0.5) & (fr <= 4.0)].sum())
+        p_high = float(Pr[(fr >= 4.0) & (fr <= 10.0)].sum())
+        hf_noise_ratio = p_high / (p_low + EPS)
+
+        # 尖峰计数：用 0.5 s 中值滤波后的残差，幅值超过脉冲 IQR 3 倍即算尖峰。
+        # 这样既能捕捉 LLP/MJJ 的密集窄脉冲，也能捕捉 WXM 那种幅值很大、
+        # 但频率不一定很高的孤立/成簇尖峰。
+        k_med = max(3, int(round(0.5 * fs)) | 1)
+        base = signal.medfilt(seg_raw, kernel_size=k_med)
+        residual = seg_raw - base
+        pulse_amp = float(np.percentile(seg_bp, 75) - np.percentile(seg_bp, 25))
+        if pulse_amp > EPS:
+            spike_idx, _ = signal.find_peaks(
+                np.abs(residual), height=3.0 * pulse_amp,
+                distance=max(1, int(round(0.05 * fs))),
+            )
+            spike_count = int(len(spike_idx))
+        else:
+            spike_count = 0
+
         # 加速度频带指标
         acc_std_bp_mg = float(np.std(seg_acc_bp))
         acc_std_raw_mg = float(np.std(seg_acc))
+        # 只在低运动窗口判“脉冲/杂波”，避免把真实运动高频误判。
+        low_motion = acc_std_bp_mg <= cfg.impulse_motion_max_mg
+        flag_impulse = bool(
+            low_motion
+            and (hf_noise_ratio >= cfg.hf_noise_ratio_warn
+                 or spike_count >= cfg.impulse_spike_count_warn)
+        )
         fa, Pa = _spectrum(seg_acc_bp, fs)
         band_a = (fa >= lo) & (fa <= hi)
         fab, Pab = fa[band_a], Pa[band_a]
@@ -1426,6 +1797,17 @@ def window_metrics(raw: RawData, polar: Optional[PolarData],
         hr_observable = bool(np.isfinite(hr_ratio) and hr_ratio >= cfg.hr_ratio_warn
                              and (not np.isfinite(hr_snr) or hr_snr >= cfg.hr_snr_warn))
 
+        # 与 HR v1.2 同源的特征。窗口级 CSV 直接输出，命名完全一致，
+        # 便于把 QC 结果和 HR 模型特征逐窗口对照。
+        hrv12_vec = extract_hrv12_features(
+            seg_morph, seg_bp, seg_acc_f, fs=fs,
+            motion_threshold=motion_threshold,
+        )
+        hrv12_feat = {
+            name: float(value)
+            for name, value in zip(HRV12_FEATURE_NAMES, hrv12_vec)
+        }
+
         rows.append(dict(
             win_idx=len(rows),
             t_start_s=float(t_start - raw_t0_epoch),
@@ -1442,7 +1824,7 @@ def window_metrics(raw: RawData, polar: Optional[PolarData],
             spectral_entropy=entropy,
             acc_std_mg=acc_std_bp_mg,
             acc_std_raw_mg=acc_std_raw_mg,
-            acc_peak_hz=acc_peak_hz,
+            qc_acc_peak_hz=acc_peak_hz,
             temp_mean=temp_mean,
             temp_std=temp_std,
             temp_min=temp_min,
@@ -1469,10 +1851,14 @@ def window_metrics(raw: RawData, polar: Optional[PolarData],
             flag_gait=int(flag_gait),
             flag_hr_weak=int(flag_hr_weak),
             flag_spec_flat=int(flag_spec_flat),
+            flag_impulse=int(flag_impulse),
+            hf_noise_ratio=float(hf_noise_ratio),
+            spike_count=int(spike_count),
             usable=int(usable),
             bad_window=int(bad_window),
             contaminated=int(contaminated),
             hr_observable=int(hr_observable),
+            **hrv12_feat,
         ))
 
     df = pd.DataFrame(rows)
@@ -1547,6 +1933,8 @@ def check_record(rec: Record, cfg: QCConfig) -> None:
             raw_green_std=raw.stats.get("green_std"),
             raw_green_unique=raw.stats.get("green_unique"),
             raw_time_format=raw.stats.get("time_format_input", ""),
+            raw_format=raw.stats.get("raw_format", "csv"),
+            source_file=raw.stats.get("source_file", os.path.basename(str(raw.path))),
             time_normalized=int(raw.time_normalized),
             preprocessed_raw_path=raw.stats.get("preprocessed_raw_path", ""),
             ppg_nan_frac=raw.stats.get("ppg_nan_frac"),
@@ -1556,6 +1944,13 @@ def check_record(rec: Record, cfg: QCConfig) -> None:
             freeze_max_s=raw.stats.get("freeze_max_s"),
             missing_packets=int(raw.stats.get("missing_packets", 0)),
             missing_packet_frac=finite(raw.stats.get("missing_packet_frac", 0.0)),
+            missing_samples=int(raw.stats.get("missing_samples", 0)),
+            time_loss_s=finite(raw.stats.get("time_loss_s", 0.0)),
+            time_loss_frac=finite(raw.stats.get("time_loss_frac", 0.0)),
+            time_gap_count=int(raw.stats.get("time_gap_count", 0)),
+            time_short_gap_count=int(raw.stats.get("time_short_gap_count", 0)),
+            time_gap_max_s=finite(raw.stats.get("time_gap_max_s", 0.0)),
+            timestamp_span_s=finite(raw.stats.get("timestamp_span_s", raw.duration_s)),
             temp_col=raw.stats.get("temp_col", ""),
             temp_nonnull=raw.stats.get("temp_nonnull"),
             temp_min=raw.stats.get("temp_min"),
@@ -1564,16 +1959,24 @@ def check_record(rec: Record, cfg: QCConfig) -> None:
             temp_std=raw.stats.get("temp_std"),
         ))
         s["raw_columns"] = ";".join(raw.stats.get("raw_columns", []))
-        if raw.duration_s < cfg.min_duration_s:
+        file_duration = getattr(rec, "original_duration_s", None)
+        try:
+            file_duration = float(file_duration)
+        except (TypeError, ValueError):
+            file_duration = None
+        if file_duration is None or file_duration <= 0:
+            file_duration = float(raw.duration_s)
+        if file_duration < cfg.min_duration_s:
             issues.append(_issue("FAIL", "RAW_TOO_SHORT",
-                                 f"原始记录时长 {raw.duration_s:.1f}s 小于 "
+                                 f"戒指原始记录时长 {file_duration:.1f}s 小于 "
                                  f"{cfg.min_duration_s:g}s"))
-        mpf = finite(raw.stats.get("missing_packet_frac", 0.0)) or 0.0
-        if mpf > cfg.max_missing_packet_frac:
+        tlf = finite(raw.stats.get("time_loss_frac", 0.0)) or 0.0
+        if tlf > cfg.max_missing_packet_frac:
             issues.append(_issue(
-                "WARN", "PKT_LOSS_FRAC",
-                f"预计丢包比例 {mpf*100:.3f}% 超过上限 "
-                f"{cfg.max_missing_packet_frac*100:.3f}%"))
+                "WARN", "TIME_LOSS",
+                f"时间戳/样本序号不连续：估计缺失 {int(raw.stats.get('missing_samples', 0))} 样本"
+                f"（{float(raw.stats.get('time_loss_s', 0.0)):.1f}s，{tlf*100:.2f}%），"
+                f"{int(raw.stats.get('time_gap_count', 0))} 个缺口"))
 
     if polar is not None:
         s.update(dict(
@@ -1658,11 +2061,25 @@ def check_record(rec: Record, cfg: QCConfig) -> None:
             oracle_within10_pct=finite((w["oracle_err_bpm"] <= 10).mean() * 100.0),
             oracle_err_median=finite(w["oracle_err_bpm"].median()),
             ppg_peak_bpm_median=finite(w["ppg_peak_bpm"].median()),
-            acc_peak_hz_median=finite(w["acc_peak_hz"].median()),
+            acc_peak_hz_median=finite(w["qc_acc_peak_hz"].median()),
             temp_mean_median=finite(w["temp_mean"].median()),
             temp_std_median=finite(w["temp_std"].median()),
             temp_missing_frac=finite(w["temp_missing_frac"].mean()),
             temp_slope_median=finite(w["temp_slope_c_per_s"].median()),
+            # 与 HR v1.2 同源的特征中位数，便于在 qc_summary 中快速筛查。
+            psd_hr_bpm_median=finite(w["psd_hr_bpm"].median()),
+            acf_hr_bpm_median=finite(w["acf_hr_bpm"].median()),
+            psd_snr_db_median=finite(w["psd_snr_db"].median()),
+            acc_rms_median=finite(w["acc_rms"].median()),
+            anc_psd_hr_bpm_median=finite(w["anc_psd_hr_bpm"].median()),
+            anc_energy_ratio_median=finite(w["anc_energy_ratio"].median()),
+            ppg_acc_coherence_median=finite(w["ppg_acc_coherence"].median()),
+            motion_flag_frac=finite(w["motion_flag"].mean()),
+            hf_noise_ratio_median=finite(w["hf_noise_ratio"].median()),
+            hf_noise_ratio_p90=finite(w["hf_noise_ratio"].quantile(0.90)),
+            spike_count_median=finite(w["spike_count"].median()),
+            impulse_frac=finite(w["flag_impulse"].mean()),
+            impulse_window_count=int(w["flag_impulse"].sum()),
         ))
         if s["bad_window_frac"] is not None and s["bad_window_frac"] > cfg.bad_window_frac_fail:
             issues.append(_issue("FAIL", "BAD_WINDOWS",
@@ -1976,7 +2393,7 @@ def discover_records(cfg: QCConfig) -> Tuple[List[Record], List[str]]:
 # ---------------------------------------------------------------------------
 
 def plot_record(rec: Record, cfg: QCConfig, plot_dir: str) -> List[str]:
-    # 为一条记录生成概览图和频谱图 PNG，并返回生成文件的路径。
+    # 为一条记录生成概览图 PNG，并返回生成文件的路径。不再生成时频图。
     if rec.raw is None:
         return []
     os.makedirs(plot_dir, exist_ok=True)
@@ -1984,14 +2401,31 @@ def plot_record(rec: Record, cfg: QCConfig, plot_dir: str) -> List[str]:
     raw = rec.raw
     fs = raw.fs_measured
     t0 = raw.t0
-    t_s = raw.sample_t - raw.sample_t[0]
-    duration_s = float(raw.duration_s)
+    diag_plot = getattr(raw, "timestamp_diag", None) or {}
+    t_actual = diag_plot.get("t_cum_s")
+    if t_actual is not None:
+        try:
+            t_actual = np.asarray(t_actual, dtype=np.float64)
+        except (TypeError, ValueError):
+            t_actual = np.array([])
+        if len(t_actual) != len(raw.green):
+            t_actual = np.array([])
+    else:
+        t_actual = np.array([])
+    if len(t_actual):
+        t_s = t_actual
+        duration_s = float(t_s[-1] + 1.0 / fs)
+        use_actual_time = True
+    else:
+        t_s = raw.sample_t - raw.sample_t[0]
+        duration_s = float(raw.duration_s)
+        use_actual_time = False
 
-    # 图1格式：raw / raw zoom / 0.5-8 Hz / 0.8-2.5 Hz / spectrum / ACC /
-    # Polar HR / full 0.8-2.5 Hz
-    bp_wide = _bandpass(raw.green, fs, 0.5, 8.0)
-    bp_hr = _bandpass(raw.green, fs, 0.8, 2.5)
-    acc_mag = np.linalg.norm(raw.acc, axis=1)
+    # 2 列布局：
+    # 左列：QC 段 raw PPG / raw ACC X / raw ACC Y / raw ACC Z（按时间戳裁剪后的完整 QC 段）
+    # 右列：raw PPG zoom / filtered PPG zoom / Polar HR（金标）/ Spectrum
+    bp_wide = _bandpass(raw.green, fs, 0.4, 5.0)
+    bp_hr = _bandpass(raw.green, fs, 0.55, 3.5)
 
     # 放大窗口不要取开头：起始阶段很容易有不稳定/瞬态。正常记录从第 60 s
     # 开始取 20 s；如果记录不足 80 s，则取最后 20 s（记录很短时从头开始）。
@@ -2000,8 +2434,16 @@ def plot_record(rec: Record, cfg: QCConfig, plot_dir: str) -> List[str]:
         zoom_start_s = 60.0
     else:
         zoom_start_s = max(0.0, duration_s - zoom_len_s)
-    zoom_start_idx = min(len(raw.green), int(round(zoom_start_s * fs)))
-    zoom_end_idx = min(len(raw.green), zoom_start_idx + int(round(zoom_len_s * fs)))
+    zoom_start_s = (
+        min(60.0, max(0.0, duration_s - zoom_len_s))
+        if duration_s >= 80.0 else max(0.0, duration_s - zoom_len_s)
+    )
+    if use_actual_time:
+        zoom_start_idx = int(np.searchsorted(t_s, zoom_start_s, side="left"))
+        zoom_end_idx = int(np.searchsorted(t_s, min(duration_s, zoom_start_s + zoom_len_s), side="right"))
+    else:
+        zoom_start_idx = min(len(raw.green), int(round(zoom_start_s * fs)))
+        zoom_end_idx = min(len(raw.green), zoom_start_idx + int(round(zoom_len_s * fs)))
     if zoom_end_idx <= zoom_start_idx:
         zoom_start_idx = 0
         zoom_end_idx = min(len(raw.green), int(round(zoom_len_s * fs)))
@@ -2013,112 +2455,253 @@ def plot_record(rec: Record, cfg: QCConfig, plot_dir: str) -> List[str]:
     zoom_end_actual = float(zoom_t[-1]) if len(zoom_t) else 0.0
     zoom_title = f"zoom, {zoom_start_actual:.0f}-{zoom_end_actual:.0f} s"
 
-    fig, axes = plt.subplots(4, 2, figsize=(16, 14))
-    ax = axes.ravel()
-    verdict = (f"{rec.summary.get('conclusion', rec.status)}/"
-               f"{rec.summary.get('grade', rec.tier)}")
-    title = (f"记录 {rec.folder} - raw green, 0-{duration_s:.0f} s "
-             f"（实测 {fs:.2f} Hz，{verdict}）")
+    fig, axes = plt.subplots(4, 2, figsize=(16, 15))
+    verdict = str(rec.summary.get("conclusion", rec.status))
+    sample_tag = str(rec.summary.get("sample_tag", "") or "")
+    tag_txt = (f" [{sample_tag}]"
+               if sample_tag and sample_tag not in ("优质", verdict)
+               else "")
+    def _fdur(key: str, fallback: Any = None) -> Optional[float]:
+        for v in (rec.summary.get(key), fallback):
+            try:
+                fv = float(v)
+                if np.isfinite(fv) and fv > 0:
+                    return fv
+            except (TypeError, ValueError):
+                pass
+        return None
 
-    ax[0].plot(t_s, raw.green, lw=0.7, color="#1f77b4")
-    ax[0].set_title(title)
-    ax[0].set_ylabel("raw PPG")
-    ax[0].set_xlabel("time (s)")
-    ax[0].grid(alpha=0.25)
+    ring_file_d = _fdur("ring_file_duration_s",
+                        getattr(rec, "original_timestamp_span_s",
+                                getattr(rec, "original_duration_s", None)))
+    ring_actual_d = _fdur("ring_actual_duration_s",
+                          getattr(rec, "original_duration_s", None))
+    ring_qc_d = _fdur("ring_qc_duration_s", None)
+    if ring_file_d is not None:
+        dur_txt = f"戒指 {ring_file_d:.0f} s"
+        if ring_actual_d is not None and abs(ring_file_d - ring_actual_d) >= 1.0:
+            dur_txt += f"（有效样本 {ring_actual_d:.0f} s）"
+        if ring_qc_d is not None and abs(ring_file_d - ring_qc_d) >= 1.0:
+            dur_txt += f" / QC段 {ring_qc_d:.0f} s"
+    else:
+        dur_txt = f"QC段 {duration_s:.0f} s"
+    title = (f"记录 {rec.folder} - raw green, {dur_txt} "
+             f"（实测 {fs:.2f} Hz，{verdict}{tag_txt}）")
 
-    ax[1].plot(zoom_t, zoom_raw, lw=0.8, color="#1f77b4")
-    ax[1].set_title(f"raw green {zoom_title}")
-    ax[1].set_ylabel("raw PPG")
-    ax[1].set_xlabel("time (s)")
-    ax[1].grid(alpha=0.25)
+    # ---- 左列：当前 QC 段完整原始 PPG + 三轴 ACC（不裁剪后再全画；按 trim 截取） ----
+    ax = axes[0, 0]
+    ax.plot(t_s, raw.green, lw=0.7, color="#1f77b4")
+    ax.set_title(title, fontsize=10, pad=14)
+    ax.set_ylabel("raw PPG")
+    ax.set_xlabel("time (s)")
+    ax.grid(alpha=0.25)
+    ax.set_xlim(0.0, duration_s)
+    ax.ticklabel_format(style="plain", axis="y", useOffset=False)
 
-    ax[2].plot(zoom_t, zoom_wide, lw=0.8, color="#1f77b4")
-    ax[2].set_title(f"0.5-8.0 Hz band-pass {zoom_title}")
-    ax[2].set_ylabel("filtered")
-    ax[2].set_xlabel("time (s)")
-    ax[2].grid(alpha=0.25)
+    for row, (col, name, color) in enumerate((
+        (0, "ACC X raw", "#ff7f0e"),
+        (1, "ACC Y raw", "#2ca02c"),
+        (2, "ACC Z raw", "#9467bd"),
+    ), start=1):
+        ax = axes[row, 0]
+        ax.plot(t_s, raw.acc[:, col], lw=0.7, color=color)
+        ax.set_title(name)
+        ax.set_ylabel("ACC (mg)")
+        ax.set_xlabel("time (s)")
+        ax.grid(alpha=0.25)
+        ax.set_xlim(0.0, duration_s)
 
-    ax[3].plot(zoom_t, zoom_hr, lw=0.9, color="#1f77b4")
-    ax[3].set_title(f"0.8-2.5 Hz band-pass {zoom_title}")
-    ax[3].set_ylabel("filtered")
-    ax[3].set_xlabel("time (s)")
-    ax[3].grid(alpha=0.25)
+    # ---- 右列：PPG 放大、滤波、金标、频谱 ----
+    ax = axes[0, 1]
+    ax.plot(zoom_t, zoom_raw, lw=0.8, color="#1f77b4")
+    ax.set_title(f"raw green {zoom_title}")
+    ax.set_ylabel("raw PPG")
+    ax.set_xlabel("time (s)")
+    ax.grid(alpha=0.25)
+    ax.set_xlim(zoom_start_actual, zoom_end_actual)
+    ax.ticklabel_format(style="plain", axis="y", useOffset=False)
+
+    ax = axes[1, 1]
+    ax.plot(zoom_t, zoom_wide, lw=0.7, color="#1f77b4", alpha=0.65,
+            label="0.4-5 Hz")
+    ax.plot(zoom_t, zoom_hr, lw=0.9, color="#d62728",
+            label="0.55-3.5 Hz")
     peaks, _ = signal.find_peaks(
         zoom_hr, distance=int(0.4 * fs),
         prominence=max(1e-12, 0.3 * np.std(zoom_hr)),
     )
-    ax[3].plot(zoom_t[peaks], zoom_hr[peaks], "r.", ms=4)
+    ax.plot(zoom_t[peaks], zoom_hr[peaks], "k.", ms=4, label="HR peaks")
+    ax.set_title(f"filtered PPG {zoom_title}")
+    ax.set_ylabel("filtered")
+    ax.set_xlabel("time (s)")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=7, loc="upper right")
+    ax.set_xlim(zoom_start_actual, zoom_end_actual)
 
+    ax = axes[2, 1]
+    if rec.polar is not None and rec.polar.start_epoch is not None:
+        pt = rec.polar.start_epoch + rec.polar.t - t0
+        ax.plot(pt, rec.polar.hr, lw=1.2, color="#d62728")
+        polar_dur = np.nan
+        try:
+            polar_dur = float(rec.polar.duration_s)
+        except (TypeError, ValueError):
+            pass
+        p_title = "Polar HR (gold standard"
+        if np.isfinite(polar_dur) and polar_dur > 0:
+            p_title += f", {polar_dur:.0f} s"
+        p_title += ")"
+        ax.set_title(p_title)
+        ax.set_ylabel("bpm")
+        ax.set_xlabel("time (s)")
+        ax.grid(alpha=0.25)
+        ax.set_xlim(0.0, duration_s)
+    else:
+        ax.text(0.5, 0.5, "no Polar file", ha="center", va="center")
+        ax.set_axis_off()
+
+    ax = axes[3, 1]
     f, p_raw = signal.periodogram(signal.detrend(raw.green), fs=fs)
     _, p_wide = signal.periodogram(bp_wide, fs=fs)
     _, p_hr = signal.periodogram(bp_hr, fs=fs)
     m = (f >= 0.5) & (f <= 4.0)
     fft_hr = float(60.0 * f[m][np.argmax(p_hr[m])]) if np.any(m) else float("nan")
-    ax[4].semilogy(f[m], p_raw[m], label="raw", alpha=0.6)
-    ax[4].semilogy(f[m], p_wide[m], label="0.5-8 Hz")
-    ax[4].semilogy(f[m], p_hr[m], label="0.8-2.5 Hz")
-    ax[4].axvline(fft_hr / 60.0, color="k", ls="--", lw=0.8,
-                  label=f"FFT {fft_hr:.1f} bpm")
-    ax[4].set_title("Spectrum")
-    ax[4].set_xlabel("frequency (Hz)")
-    ax[4].set_ylabel("PSD")
-    ax[4].legend(fontsize=8)
-    ax[4].grid(alpha=0.25)
-
-    ax[5].plot(t_s, acc_mag, lw=0.8, color="#ff7f0e")
-    ax[5].set_title("ACC magnitude")
-    ax[5].set_ylabel("|ACC| (mg)")
-    ax[5].set_xlabel("time (s)")
-    ax[5].grid(alpha=0.25)
-
-    if rec.polar is not None and rec.polar.start_epoch is not None:
-        pt = rec.polar.start_epoch + rec.polar.t - t0
-        ax[6].plot(pt, rec.polar.hr, lw=1.2, color="#d62728")
-        ax[6].set_title("Polar HR")
-        ax[6].set_ylabel("bpm")
-    else:
-        ax[6].text(0.5, 0.5, "no Polar file", ha="center", va="center")
-        ax[6].set_axis_off()
-    ax[6].set_xlabel("time (s)")
-    ax[6].grid(alpha=0.25)
-
-    ax[7].plot(t_s, bp_hr, lw=0.8, color="#1f77b4")
-    ax[7].set_title(f"0.8-2.5 Hz, full {duration_s:.0f} s")
-    ax[7].set_ylabel("filtered")
-    ax[7].set_xlabel("time (s)")
-    ax[7].grid(alpha=0.25)
+    ax.semilogy(f[m], p_raw[m], label="raw", alpha=0.6)
+    ax.semilogy(f[m], p_wide[m], label="0.4-5 Hz")
+    ax.semilogy(f[m], p_hr[m], label="0.55-3.5 Hz")
+    ax.axvline(fft_hr / 60.0, color="k", ls="--", lw=0.8,
+               label=f"FFT {fft_hr:.1f} bpm")
+    ax.set_title("Spectrum")
+    ax.set_xlabel("frequency (Hz)")
+    ax.set_ylabel("PSD")
+    ax.legend(fontsize=8)
+    ax.grid(alpha=0.25)
 
     fig.tight_layout()
     p1 = os.path.join(plot_dir, f"record_{rec.folder}_overview.png")
     fig.savefig(p1, dpi=130)
     plt.close(fig)
     written.append(p1)
-
-    # 频谱图：显示 PPG 与 ACC 幅值，并叠加 Polar HR
-    fig, axes = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
-    for ax, x, title in ((axes[0], raw.green, "绿色 PPG"),
-                          (axes[1], acc_mag, "|ACC|")):
-        f, tt, Sxx = signal.spectrogram(x - np.mean(x), fs=fs, nperseg=int(8 * fs),
-                                        noverlap=int(7 * fs), scaling="density")
-        m = (f >= 0.3) & (f <= 5.0)
-        Sdb = 10 * np.log10(Sxx[m] + EPS)
-        ax.pcolormesh(tt / 60.0, f[m], Sdb, shading="auto", cmap="magma")
-        ax.set_ylabel("频率 (Hz)")
-        ax.set_title(f"{title} 时频图")
-        if rec.polar is not None and rec.polar.start_epoch is not None:
-            pt = (rec.polar.start_epoch + rec.polar.t - t0) / 60.0
-            ax.plot(pt, rec.polar.hr / 60.0, color="cyan", lw=1.0, label="Polar 心率")
-        ax.set_ylim(0.3, 5.0)
-        handles, labels = ax.get_legend_handles_labels()
-        if handles:
-            ax.legend(loc="upper right", fontsize=8)
-    axes[1].set_xlabel("相对原始起点时间 (min)")
-    fig.tight_layout()
-    p2 = os.path.join(plot_dir, f"record_{rec.folder}_spectrogram.png")
-    fig.savefig(p2, dpi=120)
-    plt.close(fig)
-    written.append(p2)
     return written
+
+
+def plot_timestamp(rec: Record, cfg: QCConfig, plot_dir: str) -> List[str]:
+    """时间戳诊断图（参考睡眠 QC 样式）：
+    上图：原始时间戳顺序（elapsed time vs sample index，正常应近似直线）；
+    下图：相邻样本时间间隔 Δ seconds vs Clock time，仅 > 阈值（默认 1 s）标红。
+    """
+    import matplotlib.dates as mdates
+    from matplotlib.ticker import FuncFormatter
+
+    raw = rec.raw
+    if raw is None:
+        return []
+    os.makedirs(plot_dir, exist_ok=True)
+    s = rec.summary or {}
+    diag = getattr(raw, "timestamp_diag", None) or {}
+    t_step = np.asarray(diag.get("t_step_s", []), dtype=np.float64)
+    dt_ms = np.asarray(diag.get("dt_ms", []), dtype=np.float64)
+    gap_mask = np.asarray(diag.get("gap_mask", []), dtype=bool)
+    t_cum = np.asarray(diag.get("t_cum_s", []), dtype=np.float64)
+    thr_s = float(diag.get("gap_threshold_s",
+                           getattr(cfg, "time_gap_threshold_s", 1.0)))
+    base_s = float(diag.get("base_dt_ms", 1000.0 / max(1e-9, raw.fs_measured))) / 1000.0
+    if len(t_step) == 0:
+        t_rel = raw.sample_t - raw.sample_t[0]
+        t_step = t_rel[1:]
+        dt_ms = np.diff(t_rel) * 1000.0
+        gap_mask = np.zeros(len(dt_ms), dtype=bool)
+        t_cum = t_rel
+    dt_s = dt_ms / 1000.0
+
+    def _num(key: str, default: float = 0.0) -> float:
+        try:
+            v = float(s.get(key))
+            return v if np.isfinite(v) else default
+        except (TypeError, ValueError):
+            return default
+
+    loss_s = _num("time_loss_s")
+    loss_frac = _num("time_loss_frac")
+    gap_count = int(_num("time_gap_count"))
+    short_count = int(_num("time_short_gap_count"))
+    max_gap_s = _num("time_gap_max_s")
+    missing_samples = int(_num("missing_samples"))
+
+    fig, axes = plt.subplots(2, 1, figsize=(15, 8.5),
+                             gridspec_kw={"height_ratios": [1.15, 1.0]})
+    t0 = float(raw.t0)
+    n_pts = len(t_cum)
+    # ---- 上图：原始时间戳顺序（纵轴统一用秒） ----
+    ax = axes[0]
+    if n_pts:
+        elapsed_s = t_cum.astype(np.float64)
+        ax.plot(np.arange(n_pts), elapsed_s, lw=1.0, color="#1f77b4")
+        ax.set_ylim(0.0, max(1e-9, float(np.nanmax(elapsed_s))) * 1.05)
+        start_dt = datetime.fromtimestamp(t0, TZ)
+        end_dt = datetime.fromtimestamp(t0 + float(t_cum[-1]), TZ)
+        range_txt = (f"{start_dt:%Y-%m-%d %H:%M:%S}–{end_dt:%H:%M:%S} "
+                     f"({float(t_cum[-1]):.1f} s)")
+    else:
+        range_txt = "no timestamp data"
+    ax.set_title("原始时间戳顺序（正常应是一条近似直线）", fontsize=11)
+    ax.set_xlabel("Sample index")
+    ax.set_ylabel("Elapsed time (s)")
+    ax.grid(alpha=0.25)
+    info_txt = (f"{range_txt}\n"
+                f"样本 {n_pts} | 缺口 >{thr_s:g}s: {gap_count} 次"
+                f"（{loss_s:.2f}s, {loss_frac * 100:.2f}%） | "
+                f"≤{thr_s:g}s 间隔: {short_count} 次（视为正常）\n"
+                f"缺失样本 {missing_samples} | 最大缺口 {max_gap_s:.2f}s")
+    ax.text(0.01, 0.97, info_txt, transform=ax.transAxes, ha="left", va="top",
+            fontsize=9, bbox=dict(boxstyle="round", facecolor="white",
+                                  alpha=0.88, edgecolor="#bbbbbb"))
+
+    # ---- 下图：相邻时间间隔 Δ seconds vs 时钟时间 ----
+    ax = axes[1]
+    valid = np.isfinite(dt_s) & (dt_s > 0) & (len(t_step) == len(dt_s))
+    if len(t_step) and len(dt_s) == len(t_step):
+        # 用本地时钟（北京时间）的 naive datetime 作图，避免 DateFormatter 按 UTC 显示偏移 8 小时
+        clock_dt = [datetime.fromtimestamp(float(t0 + x), TZ).replace(tzinfo=None)
+                    for x in t_step]
+        x_num = mdates.date2num(clock_dt)
+        ax.plot(x_num[valid], dt_s[valid], lw=0.6, color="#1f77b4",
+                alpha=0.85, label="Δ seconds")
+        gap_valid = valid & gap_mask
+        ax.scatter(x_num[gap_valid], dt_s[gap_valid], s=26, color="red",
+                   zorder=5, label=f"gap > {thr_s:g}s")
+        span_s = float(t_cum[-1]) if len(t_cum) else 0.0
+        if span_s <= 300.0:
+            ax.xaxis.set_major_locator(mdates.SecondLocator(bysecond=range(0, 60, 30)))
+        elif span_s <= 1200.0:
+            ax.xaxis.set_major_locator(mdates.MinuteLocator(interval=1))
+        elif span_s <= 3600.0:
+            ax.xaxis.set_major_locator(mdates.MinuteLocator(interval=2))
+        else:
+            ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
+        ax.tick_params(axis="x", labelsize=8)
+    else:
+        ax.scatter([], [], color="red", label=f"gap > {thr_s:g}s")
+    ax.axhline(thr_s, color="red", ls="--", lw=0.8, alpha=0.8)
+    ax.set_yscale("log")
+    pos_vals = dt_s[np.isfinite(dt_s) & (dt_s > 0)]
+    lo = max(1e-5, min(float(base_s) * 0.6,
+                       float(np.min(pos_vals)) * 0.8 if pos_vals.size else base_s * 0.6))
+    hi = max(thr_s * 2.2, float(np.max(pos_vals)) * 1.5 if pos_vals.size else thr_s * 2.2)
+    ax.set_ylim(lo, hi)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.set_ylabel("Δ seconds")
+    ax.set_xlabel("Clock time")
+    ax.grid(alpha=0.25, which="both")
+    ax.legend(loc="upper right", fontsize=8)
+
+    fig.suptitle(f"记录 {rec.folder} 时间戳诊断（原始顺序）", fontsize=12)
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    out = os.path.join(plot_dir, f"record_{rec.folder}_timestamp.png")
+    fig.savefig(out, dpi=130)
+    plt.close(fig)
+    return [out]
 
 
 def plot_dataset(records: List[Record], cfg: QCConfig, out_path: str) -> None:
@@ -2217,7 +2800,7 @@ SUMMARY_COLUMNS = [
     "conclusion", "grade", "overall_score",
     "completeness_pct", "ppg_score", "acc_score", "elapsed_s",
     "raw_missing", "polar_missing", "reasons", "warnings",
-    "raw_file", "polar_file", "polar_used", "pair_offset_s",
+    "raw_file", "raw_format", "source_file", "polar_file", "polar_used", "pair_offset_s",
     "raw_rows", "raw_packets", "raw_duration_s", "fs_measured", "fs_claimed", "fs_ratio",
     "raw_time_format", "time_normalized", "preprocessed_raw_path",
     "preprocessed_polar_path",
@@ -2240,6 +2823,11 @@ SUMMARY_COLUMNS = [
     "dom_within5_pct", "dom_within10_pct",
     "oracle_within5_pct", "oracle_within10_pct", "oracle_err_median",
     "ppg_peak_bpm_median", "acc_peak_hz_median",
+    "psd_hr_bpm_median", "acf_hr_bpm_median", "psd_snr_db_median",
+    "acc_rms_median", "anc_psd_hr_bpm_median", "anc_energy_ratio_median",
+    "ppg_acc_coherence_median", "motion_flag_frac",
+    "hf_noise_ratio_median", "hf_noise_ratio_p90",
+    "spike_count_median", "impulse_frac", "impulse_window_count",
     "temp_col", "temp_nonnull", "temp_min", "temp_max", "temp_mean", "temp_std",
     "temp_mean_median", "temp_std_median", "temp_missing_frac", "temp_slope_median",
     "n_issues", "n_fail", "n_warn", "issues",
@@ -2274,6 +2862,23 @@ def write_outputs(records: List[Record], cfg: QCConfig,
     summary = _summary_frame(records)
     summary_path = os.path.join(out_dir, "qc_summary.csv")
     summary.to_csv(summary_path, index=False, encoding="utf-8-sig")
+
+    # 特征字典：明确哪些列和 HR v1.2 完全同源，哪些是 QC 专用指标。
+    window_cols = []
+    for r in records:
+        if r.windows is not None and not r.windows.empty:
+            window_cols = list(r.windows.columns)
+            break
+    manifest = []
+    for name in window_cols:
+        source = ("HR_v1.2_shared" if name in HRV12_FEATURE_NAMES
+                  else "QC_v2")
+        manifest.append({"feature": name, "source": source,
+                         "file": "qc_windows/*.csv"})
+    pd.DataFrame(manifest).to_csv(
+        os.path.join(out_dir, "qc_feature_manifest.csv"),
+        index=False, encoding="utf-8-sig",
+    )
 
     # 数据集级结构化报告对象
     status_counts = summary["status"].value_counts().to_dict()

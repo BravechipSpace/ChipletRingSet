@@ -23,7 +23,7 @@
     qc_out/qc_summary.json
     qc_out/qc_summary.xlsx
     qc_out/qc_plots/record_<受试者>__<场景>_overview.png
-    qc_out/qc_plots/record_<受试者>__<场景>_spectrogram.png
+    qc_out/qc_plots/record_<受试者>__<场景>_timestamp.png
     qc_out/qc_plots/dataset_summary.png
     qc_out/qc_plots/subject_<受试者>_summary.png
     qc_out/qc_windows/record_<受试者>__<场景>_windows.csv
@@ -39,6 +39,8 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import glob
 import importlib.util
 import json
 import os
@@ -78,6 +80,7 @@ DEFAULT_HARDWARE: Dict[str, float] = {
     "min_duration_fail_s": 30.0,
     "max_packet_loss_frac": 0.010,
     "packet_loss_fail_frac": 0.050,
+    "time_gap_threshold_s": 1.0,
     "max_nan_frac": 0.001,
     "nan_fail_frac": 0.050,
     "fs_warn_frac": 0.020,
@@ -123,8 +126,35 @@ VERDICT_WATCH = "可用（需关注）"
 VERDICT_UNUSABLE = "不可用"
 
 STATUS_CN = {"PASS": "通过", "WARN": "关注", "FAIL": "失败", "N/A": "不适用"}
-SCENE_CN = {"rest": "静息", "walk": "走路", "shake": "甩动", "mixed": "混合", "other": "其他"}
-SCENE_ORDER = {"rest": 0, "walk": 1, "shake": 2, "mixed": 3, "other": 4}
+SCENE_CN = {
+    "rest": "静息",
+    "stand": "站立",
+    "phone": "玩手机",
+    "walk": "正常走",
+    "fast_walk": "快走",
+    "stairs": "上下楼梯",
+    "jog": "慢跑",
+    "recovery": "跑后恢复",
+    "shake": "甩动",
+    "mixed": "混合",
+    "other": "其他",
+}
+SCENE_ORDER = {
+    "rest": 0, "stand": 1, "phone": 2, "walk": 3, "fast_walk": 4,
+    "stairs": 5, "jog": 6, "recovery": 7, "shake": 8, "mixed": 9,
+    "other": 10,
+}
+SCENE_EXACT = {
+    "静息": "rest", "休息": "rest",
+    "站立": "stand", "站": "stand",
+    "玩手机": "phone", "手机": "phone",
+    "正常走": "walk",
+    "快走": "fast_walk",
+    "上下楼梯": "stairs", "楼梯": "stairs",
+    "慢跑": "jog",
+    "跑后恢复": "recovery", "恢复": "recovery",
+    "甩动": "shake", "甩手": "shake", "上下摆动": "shake", "摆动": "shake",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -178,17 +208,27 @@ def md_table(headers: List[str], rows: List[List[Any]]) -> str:
 
 
 def classify_scene(name: str) -> str:
-    text = str(name).lower()
-    tags = []
-    if any(k in text for k in ("静息", "休息", "rest", "sit", "seated")):
-        tags.append("rest")
-    if any(k in text for k in ("走", "walk", "jog", "run")):
-        tags.append("walk")
-    if any(k in text for k in ("摆", "甩", "摇", "shake", "wave", "swing")):
-        tags.append("shake")
-    if len(tags) > 1:
+    """把具体场景名映射到细粒度 scene_type，不再把站立/玩手机等归为 other。"""
+    text = re.sub(r"^\d{4}-?\d{2}-?\d{2}_", "", str(name)).strip()
+    if text in SCENE_EXACT:
+        return SCENE_EXACT[text]
+    low = text.lower()
+    # 顺序很重要：先匹配更长/更具体的场景。
+    rules = [
+        ("stairs", ("上下楼梯", "楼梯", "stair")),
+        ("fast_walk", ("快走", "fast walk", "brisk walk")),
+        ("recovery", ("跑后恢复", "恢复", "recovery")),
+        ("jog", ("慢跑", "jog", "running")),
+        ("walk", ("正常走", "走", "walk")),
+        ("stand", ("站立", "站", "stand")),
+        ("phone", ("玩手机", "手机", "phone")),
+        ("rest", ("静息", "休息", "rest", "sit", "seated")),
+        ("shake", ("甩动", "摆", "摇", "shake", "wave", "swing")),
+    ]
+    hits = [key for key, words in rules if any(w in low for w in words)]
+    if len(hits) > 1:
         return "mixed"
-    return tags[0] if tags else "other"
+    return hits[0] if hits else "other"
 
 
 def verdict_rank(verdict: str) -> int:
@@ -207,8 +247,15 @@ def worst_verdict(records: List[core.Record]) -> Optional[str]:
 
 
 def _looks_like_raw(path: str, cfg: core.QCConfig) -> bool:
-    """检查 CSV 表头是否包含时间、PPG 和 ACC 列。"""
+    """检查 CSV 表头或 .dat/.bin 包格式。"""
+    suffix = os.path.splitext(str(path))[1].lower()
     try:
+        if suffix == ".dat":
+            with open(path, "r", encoding=cfg.encoding, errors="ignore") as f:
+                first = f.readline()
+            return "ppg:" in first and "unix:" in first
+        if suffix == ".bin":
+            return os.path.getsize(path) > 0 and os.path.getsize(path) % 15 == 0
         with open(path, "r", encoding=cfg.encoding, errors="ignore") as f:
             header = f.readline().strip()
         cols = [c.strip().strip('"').lower() for c in header.split(cfg.delimiter)]
@@ -217,6 +264,48 @@ def _looks_like_raw(path: str, cfg: core.QCConfig) -> bool:
         return all(c in cols for c in required)
     except Exception:
         return False
+
+
+def _list_raw(directory: str, cfg: core.QCConfig) -> List[str]:
+    """列出可直接读取的原始文件：.csv / .dat / .bin。"""
+    if not directory or not os.path.isdir(directory):
+        return []
+    files = []
+    for name in os.listdir(directory):
+        if name.startswith(".") or name.startswith("心率结果_"):
+            continue
+        if os.path.splitext(name)[1].lower() not in (".csv", ".dat", ".bin"):
+            continue
+        path = os.path.join(directory, name)
+        if os.path.isfile(path) and _looks_like_raw(path, cfg):
+            files.append(path)
+    return sorted(files, key=core._natural_key)
+
+
+def _flat_raw_key(path: str) -> str:
+    name = os.path.basename(path)
+    low = name.lower()
+    for suffix in (".txt.dat", ".txt.bin", ".dat", ".bin", ".csv"):
+        if low.endswith(suffix):
+            return name[:-len(suffix)]
+    return os.path.splitext(name)[0]
+
+
+def _flat_raw_groups(directory: str, cfg: core.QCConfig) -> List[tuple[str, str]]:
+    """把一个扁平目录里的 .dat/.bin/.csv 按同名基名配对，.dat 优先。"""
+    groups: Dict[str, List[str]] = {}
+    for path in _list_raw(directory, cfg):
+        groups.setdefault(_flat_raw_key(path), []).append(path)
+    out = []
+    for key in sorted(groups, key=core._natural_key):
+        paths = groups[key]
+        chosen = next((p for p in paths if p.lower().endswith(".dat")), None)
+        if chosen is None:
+            chosen = next((p for p in paths if p.lower().endswith(".bin")), None)
+        if chosen is None:
+            chosen = paths[0]
+        out.append((key, chosen))
+    return out
 
 
 def _list_csv(directory: str) -> List[str]:
@@ -291,6 +380,7 @@ def load_config(config_path: Optional[str]) -> Tuple[core.QCConfig, Dict[str, fl
             v = core.finite(value)
             if v is not None:
                 trim_cfg[key] = float(v)
+    cfg.time_gap_threshold_s = float(hardware.get("time_gap_threshold_s", 1.0))
     return cfg, hardware, signal_cfg, trim_cfg, data
 
 
@@ -315,6 +405,11 @@ def _scene_has_data(path: str, cfg: core.QCConfig) -> bool:
     raw = _find_subdir(path, [cfg.raw_subdir, "戒指", "raw"])
     polar = _find_subdir(path, [cfg.polar_subdir, "polar", "Polar"])
     return bool(raw or polar)
+
+
+def _has_direct_raw(path: str, cfg: core.QCConfig) -> bool:
+    """场景目录下直接放 CSV/.dat/.bin（没有 戒指 子目录）。"""
+    return bool(_flat_raw_groups(path, cfg))
 
 
 def discover_inputs(root: str, cfg: core.QCConfig) -> List[Dict[str, Any]]:
@@ -349,18 +444,15 @@ def discover_inputs(root: str, cfg: core.QCConfig) -> List[Dict[str, Any]]:
             sd = os.path.join(sdir, sn)
             if not os.path.isdir(sd) or _is_ignored(sd, sn, cfg):
                 continue
-            if _scene_has_data(sd, cfg):
+            if _scene_has_data(sd, cfg) or _has_direct_raw(sd, cfg):
                 add_scene(subject, sn, sd)
                 found = True
 
         # 兼容 运动数据1120 这种“受试者目录下直接放 静息.csv / 走路.csv /
         # 上下摆动.csv”的扁平结构。
         if not found:
-            for path in _list_csv(sdir):
-                if _looks_like_raw(path, cfg):
-                    add_scene(subject,
-                              os.path.splitext(os.path.basename(path))[0],
-                              sdir, raw_file=path)
+            for key, path in _flat_raw_groups(sdir, cfg):
+                add_scene(subject, key, sdir, raw_file=path)
 
     root_name = os.path.basename(os.path.abspath(root)) or "ALL"
 
@@ -390,13 +482,10 @@ def discover_inputs(root: str, cfg: core.QCConfig) -> List[Dict[str, Any]]:
         for name, sdir in scene_dirs:
             add_scene(root_name, name, sdir)
 
-    # root 下直接放 CSV：一个 CSV 一个场景
+    # root 下直接放 .csv/.dat/.bin：按基名配对，一个记录一个场景
     if not items:
-        for path in _list_csv(root):
-            if _looks_like_raw(path, cfg):
-                add_scene(root_name,
-                          os.path.splitext(os.path.basename(path))[0],
-                          root, raw_file=path)
+        for key, path in _flat_raw_groups(root, cfg):
+            add_scene(root_name, key, root, raw_file=path)
     return items
 
 
@@ -458,31 +547,82 @@ def _trim_raw(rec: core.Record, cfg: core.QCConfig,
     if raw is None:
         rec.trim_note = "无原始数据，未裁剪"  # type: ignore[attr-defined]
         return
+    # 保留完整原始信号给 overview 左列绘图；裁剪只作用于 QC 分析用的 rec.raw。
+    full_raw = copy.copy(raw)
+    full_raw.stats = dict(raw.stats)
+    full_raw.issues = list(raw.issues)
+    rec.full_raw = full_raw            # type: ignore[attr-defined]
 
     duration = float(raw.duration_s)
     rec.original_duration_s = duration  # type: ignore[attr-defined]
+    ts_span_full = raw.stats.get("timestamp_span_s")
+    try:
+        ts_span_full = float(ts_span_full)
+    except (TypeError, ValueError):
+        ts_span_full = None
+    if ts_span_full is None or not np.isfinite(ts_span_full) or ts_span_full <= 0:
+        ts_span_full = duration
+    rec.original_timestamp_span_s = ts_span_full  # type: ignore[attr-defined]
+    rec.qc_timestamp_span_s = ts_span_full         # type: ignore[attr-defined]
+    rec.trim_start_s = 0.0
+    rec.trim_end_s = 0.0
     if start <= 0 and end <= 0:
         rec.trim_note = "未启用裁剪"  # type: ignore[attr-defined]
         return
-    if duration - start - end < 30.0:
-        rec.trim_note = (f"原始仅 {duration:.1f}s，裁剪后不足 30s，"
+    if ts_span_full - start - end < 30.0:
+        rec.trim_note = (f"原始时间跨度仅 {ts_span_full:.1f}s，裁剪后不足 30s，"
                          f"本次未裁剪")  # type: ignore[attr-defined]
         return
 
     fs = float(raw.fs_measured)
-    i0 = max(0, int(round(start * fs)))
-    i1 = min(len(raw.green), len(raw.green) - int(round(end * fs)))
-    if i1 - i0 < int(30.0 * fs):
-        rec.trim_note = (f"原始仅 {duration:.1f}s，裁剪后不足 30s，"
+    diag_full = getattr(raw, "timestamp_diag", None) or {}
+    elapsed_full = None
+    try:
+        arr = np.asarray(diag_full.get("t_cum_s", []), dtype=np.float64)
+        if len(arr) == len(raw.green):
+            elapsed_full = arr
+    except (TypeError, ValueError):
+        elapsed_full = None
+
+    if elapsed_full is not None and len(elapsed_full):
+        # 按时间戳（实际时间轴）裁剪：保留 [start, 总跨度-end] 之间的样本
+        i0 = int(np.searchsorted(elapsed_full, start, side="left"))
+        end_limit = max(0.0, ts_span_full - end)
+        i1 = int(np.searchsorted(elapsed_full, end_limit, side="right"))
+        i0 = max(0, min(i0, len(elapsed_full)))
+        i1 = max(i0, min(i1, len(elapsed_full)))
+        if i1 > i0:
+            actual_start = float(elapsed_full[i0])
+            actual_end = float(ts_span_full -
+                               (elapsed_full[i1 - 1] + 1.0 / fs))
+            qc_span_est = float(elapsed_full[i1 - 1] - elapsed_full[i0] + 1.0 / fs)
+        else:
+            actual_start = actual_end = 0.0
+            qc_span_est = 0.0
+    else:
+        # 没有逐样本时间轴时退回按样本序号裁剪
+        i0 = max(0, int(round(start * fs)))
+        i1 = min(len(raw.green), len(raw.green) - int(round(end * fs)))
+        actual_start = i0 / max(1e-9, fs)
+        actual_end = (len(raw.green) - i1) / max(1e-9, fs)
+        qc_span_est = max(0.0, ts_span_full - actual_start - actual_end)
+
+    if i1 <= i0 or qc_span_est < 30.0:
+        rec.qc_timestamp_span_s = ts_span_full  # type: ignore[attr-defined]
+        rec.trim_note = (f"原始时间跨度仅 {ts_span_full:.1f}s，裁剪后不足 30s，"
                          f"本次未裁剪")  # type: ignore[attr-defined]
         return
 
-    actual_start = i0 / max(1e-9, fs)
-    actual_end = (len(raw.green) - i1) / max(1e-9, fs)
+    n_kept = i1 - i0
+    old_t0 = float(raw.t0)
+    if elapsed_full is not None:
+        new_t0 = old_t0 + float(elapsed_full[i0])
+    else:
+        new_t0 = old_t0 + actual_start
 
     raw.green = raw.green[i0:i1].copy()
     raw.acc = raw.acc[i0:i1].copy()
-    raw.sample_t = raw.sample_t[i0:i1].copy()
+    raw.sample_t = new_t0 + np.arange(n_kept, dtype=np.float64) / fs
     if raw.temp is not None:
         raw.temp = raw.temp[i0:i1].copy()
 
@@ -581,10 +721,19 @@ def _trim_raw(rec: core.Record, cfg: core.QCConfig,
             temp_std=core.finite(np.nanstd(temp)) if good_t.any() else None,
         ))
 
+    # 重新计算裁剪后 QC 段的时间丢失指标和时间戳图数据
+    seg_stats, seg_diag, qc_span = core.slice_timestamp_audit(
+        diag_full, i0, i1, fs,
+        gap_threshold_s=float(getattr(cfg, "time_gap_threshold_s", 1.0)))
+    if seg_diag is not None:
+        raw.timestamp_diag = seg_diag
+        raw.stats.update(seg_stats)
+        rec.qc_timestamp_span_s = float(seg_stats.get("timestamp_span_s", qc_span_est))  # type: ignore[attr-defined]
+
     rec.trim_start_s = actual_start  # type: ignore[attr-defined]
     rec.trim_end_s = actual_end      # type: ignore[attr-defined]
-    rec.trim_note = (f"已去掉前 {actual_start:.0f}s、后 {actual_end:.0f}s，"
-                     f"QC 使用中间 {raw.duration_s:.0f}s")  # type: ignore[attr-defined]
+    rec.trim_note = (f"已按时间戳去掉前 {actual_start:.1f}s、后 {actual_end:.1f}s，"
+                     f"QC 使用中间 {rec.qc_timestamp_span_s:.1f}s")  # type: ignore[attr-defined]
 
 
 def process_record(item: Dict[str, Any], cfg: core.QCConfig,
@@ -607,12 +756,10 @@ def process_record(item: Dict[str, Any], cfg: core.QCConfig,
         rec.raw_path = str(explicit_raw)
     else:
         raw_dir = _find_subdir(sdir, [cfg.raw_subdir, "戒指", "raw"])
-        raw_files = _list_csv(raw_dir) if raw_dir else []
+        raw_files = [p for _, p in _flat_raw_groups(raw_dir, cfg)] if raw_dir else []
         if not raw_files:
-            # 兼容直接放在场景目录下的 静息.csv / 走路.csv / 上下摆动.csv
-            for path in _list_csv(sdir):
-                if _looks_like_raw(path, cfg):
-                    raw_files.append(path)
+            # 兼容直接放在场景目录下的 静息.csv / 走路.csv / 上下摆动.csv / .dat / .bin
+            raw_files = [p for _, p in _flat_raw_groups(sdir, cfg)]
         if raw_files:
             raw_files = sorted(raw_files, key=core._natural_key)
             rec.raw_path = raw_files[0]
@@ -727,9 +874,11 @@ def assess_hardware(rec: core.Record, cfg: core.QCConfig,
             warn(f"实测采样率 {fs:.2f} Hz 与标称 {cfg.nominal_fs:g} Hz 偏差 "
                  f"{fs_dev*100:.1f}%", 12.0)
 
-    # 时长
-    duration = fnum(raw.duration_s)
-    details["duration_s"] = duration
+    # 时长（用戒指原始文件时长；裁剪后的 QC 段时长另见 ring_qc_duration_s）
+    file_duration = fnum(getattr(rec, "original_duration_s", None))
+    if file_duration is None or file_duration <= 0:
+        file_duration = fnum(raw.duration_s)
+    duration = file_duration
     if duration is None:
         reason("无法计算记录时长", 40.0)
     elif duration < thr["min_duration_fail_s"]:
@@ -737,14 +886,17 @@ def assess_hardware(rec: core.Record, cfg: core.QCConfig,
     elif duration < thr["min_duration_s"]:
         warn(f"记录时长 {duration:.1f}s 小于建议值 {thr['min_duration_s']:g}s", 12.0)
 
-    # 丢包
-    loss = fnum(s.get("missing_packet_frac"))
-    details["missing_packet_frac"] = loss
-    if loss is not None:
-        if loss > thr["packet_loss_fail_frac"]:
-            reason(f"预计丢包 {loss*100:.2f}% 超过 {thr['packet_loss_fail_frac']*100:g}%", 35.0)
-        elif loss > thr["max_packet_loss_frac"]:
-            warn(f"预计丢包 {loss*100:.3f}% 超过 {thr['max_packet_loss_frac']*100:g}%", 12.0)
+    # 时间戳/样本序号丢失（按完整原始文件统计）
+    loss_frac = fnum(s.get("time_loss_frac"), 0.0) or 0.0
+    loss_s = fnum(s.get("time_loss_s"), 0.0) or 0.0
+    details["time_loss_s"] = loss_s
+    details["time_loss_frac"] = loss_frac
+    if loss_frac > thr["packet_loss_fail_frac"]:
+        reason(f"时间戳不连续：估计丢失 {loss_s:.1f}s（{loss_frac*100:.2f}%），"
+               f"超过 {thr['packet_loss_fail_frac']*100:g}%", 35.0)
+    elif loss_frac > thr["max_packet_loss_frac"]:
+        warn(f"时间戳缺口：估计丢失 {loss_s:.1f}s（{loss_frac*100:.2f}%），"
+             f"超过 {thr['max_packet_loss_frac']*100:g}%", 12.0)
 
     # 时间戳
     n_rows = max(1, int(raw.n_rows))
@@ -957,6 +1109,25 @@ def assess_signal(rec: core.Record, cfg: core.QCConfig,
     if flat is not None and flat > thr["flat_frac_max"]:
         warn(f"平坦线比例 {flat*100:.0f}%", 8.0)
 
+    # 原始 PPG 脉冲/高频杂波：主要针对静息/玩手机/站立等安静场景。
+    # 活动场景(走/跑/楼梯)本身就有高频运动成分，不在这里下“脉冲干扰”文件结论；
+    # 但 qc_windows 里的 flag_impulse 仍逐窗保留，供人工回看。
+    impulse_frac = fnum(s.get("impulse_frac"))
+    hf_med = fnum(s.get("hf_noise_ratio_median"))
+    spike_med = fnum(s.get("spike_count_median"))
+    details.update(impulse_frac=impulse_frac,
+                   hf_noise_ratio_median=hf_med,
+                   spike_count_median=spike_med)
+    # 没有活动标签的试采数据（scene_type=other）也按安静候选处理；
+    # 有明确走/跑/楼梯标签的场景则不在这里下脉冲结论。
+    quiet_scene = getattr(rec, "scene_type", "") in {"rest", "phone", "stand", "other"}
+    if quiet_scene and impulse_frac is not None and impulse_frac >= cfg.impulse_fail_frac:
+        reason(f"PPG 脉冲/高频杂波窗口 {impulse_frac*100:.0f}%"
+               f"（4–10Hz/0.5–4Hz 中位数 {hf_med if hf_med is not None else 0.0:.2f}）", 35.0)
+    elif quiet_scene and impulse_frac is not None and impulse_frac >= cfg.impulse_warn_frac:
+        warn(f"PPG 脉冲/高频杂波窗口 {impulse_frac*100:.0f}%"
+             f"（4–10Hz/0.5–4Hz 中位数 {hf_med if hf_med is not None else 0.0:.2f}）", 18.0)
+
     # 静息/坐姿时 ACC 能量很低，PPG-ACC 相干性容易因两路都很小而虚高；
     # 只有 ACC 能量确实达到运动水平时，才把相干/步态匹配当作运动伪影告警。
     acc_std_med = fnum(s.get("acc_std_mg_median"), 0.0) or 0.0
@@ -999,6 +1170,8 @@ def assess_signal(rec: core.Record, cfg: core.QCConfig,
         score -= (thr["acdc_warn"] - acdc) / max(1e-9, thr["acdc_warn"]) * 4.0
     if flat is not None:
         score -= max(0.0, flat - thr["flat_frac_max"]) * 40.0
+    if quiet_scene and impulse_frac is not None:
+        score -= min(35.0, max(0.0, impulse_frac - cfg.impulse_warn_frac) * 70.0)
     if motion_present and coh is not None:
         score -= max(0.0, coh - thr["coh_warn"]) * 30.0
     if motion_present and gait is not None:
@@ -1050,6 +1223,7 @@ def _sample_tag_and_weight(s: Dict[str, Any], verdict: str) -> Tuple[str, float]
     gait = fnum(s.get("gait_match_frac"))
     hr_obs = fnum(s.get("hr_observable_frac"))
     hr_ratio = fnum(s.get("hr_ratio_median"))
+    impulse = fnum(s.get("impulse_frac"))
     motion_present = bool(s.get("motion_present"))
 
     tags: List[str] = []
@@ -1061,11 +1235,16 @@ def _sample_tag_and_weight(s: Dict[str, Any], verdict: str) -> Tuple[str, float]
     if ((hr_obs is not None and hr_obs < 0.50)
             or (hr_ratio is not None and hr_ratio < 0.10)):
         tags.append("HR弱可观测")
+    if (impulse is not None and impulse >= 0.20
+            and str(s.get("scene_type", "")) in {"rest", "phone", "stand", "other"}):
+        tags.append("脉冲干扰")
 
     if not tags:
         return ("其他需关注", 0.80) if verdict == VERDICT_WATCH else ("优质", 1.0)
 
     tag = "+".join(tags)
+    if "脉冲干扰" in tag:
+        return tag, 0.30
     weights = {
         "低幅": 0.65,
         "运动伪影": 0.75,
@@ -1174,6 +1353,36 @@ def apply_assessment(rec: core.Record, hw: Dict[str, Any], sig: Dict[str, Any]) 
     for key, value in sig.get("details", {}).items():
         s[key] = value
 
+    # 文件时长：戒指原始文件 / 戒指 QC 裁剪段 / Polar 文件，分开记录
+    if rec.raw is not None:
+        ring_actual_dur = fnum(getattr(rec, "original_duration_s", None))
+        if ring_actual_dur is None or ring_actual_dur <= 0:
+            ring_actual_dur = fnum(s.get("raw_duration_s"))
+        ring_file_dur = fnum(getattr(rec, "original_timestamp_span_s", None))
+        if ring_file_dur is None or ring_file_dur <= 0:
+            ring_file_dur = fnum(s.get("timestamp_span_s"))
+        if ring_file_dur is None or ring_file_dur <= 0:
+            ring_file_dur = ring_actual_dur
+        ring_qc_dur = fnum(getattr(rec, "qc_timestamp_span_s", None))
+        if ring_qc_dur is None or ring_qc_dur <= 0:
+            ring_qc_dur = ring_file_dur
+        if ring_file_dur is not None and ring_actual_dur is not None:
+            time_missing_total = max(0.0, float(ring_file_dur) - float(ring_actual_dur))
+        else:
+            time_missing_total = None
+    else:
+        ring_file_dur = None
+        ring_actual_dur = None
+        ring_qc_dur = None
+        time_missing_total = None
+    s["ring_file_duration_s"] = ring_file_dur
+    s["ring_actual_duration_s"] = ring_actual_dur
+    s["ring_qc_duration_s"] = ring_qc_dur
+    s["time_missing_total_s"] = time_missing_total
+    s["polar_file_duration_s"] = (
+        fnum(rec.polar.duration_s) if rec.polar is not None else None
+    )
+
     sample_tag, sample_weight = _sample_tag_and_weight(s, verdict)
     s["sample_tag"] = sample_tag
     s["sample_weight"] = sample_weight
@@ -1226,6 +1435,11 @@ def build_subject_summary(records: List[core.Record]) -> List[Dict[str, Any]]:
         rest = by_type.get("rest", [])
         walk = by_type.get("walk", [])
         shake = by_type.get("shake", [])
+        activity_keys = {"rest", "stand", "phone", "walk", "fast_walk",
+                         "stairs", "jog", "recovery"}
+        activities = [r for r in recs
+                      if getattr(r, "scene_type", "other") in activity_keys
+                      and getattr(r, "scene_type", "other") != "rest"]
 
         def type_verdict(items: List[core.Record]) -> str:
             if not items:
@@ -1244,7 +1458,7 @@ def build_subject_summary(records: List[core.Record]) -> List[Dict[str, Any]]:
                     acts.append("复测/关注")
             return "、".join(dict.fromkeys(acts))
 
-        hr_scenes = rest + walk
+        hr_scenes = rest + activities
         if hr_scenes:
             unusable_hr = [r for r in hr_scenes
                            if r.summary.get("verdict") == VERDICT_UNUSABLE]
@@ -1255,7 +1469,7 @@ def build_subject_summary(records: List[core.Record]) -> List[Dict[str, Any]]:
 
         if unusable_hr:
             subject_verdict = "不可用 / 需补采"
-            recommendation = "换戒指或重新佩戴补采（静息/走路）"
+            recommendation = "换戒指或重新佩戴补采（静息/活动）"
         elif any(r.summary.get("verdict") == VERDICT_UNUSABLE for r in shake):
             subject_verdict = "可用（ACC 异常）"
             recommendation = "可用；确认 ACC 量程或减幅复测"
@@ -1270,7 +1484,7 @@ def build_subject_summary(records: List[core.Record]) -> List[Dict[str, Any]]:
             recommendation = "可直接使用"
         else:
             subject_verdict = "待定"
-            recommendation = "缺少静息/走路场景，建议补采"
+            recommendation = "缺少静息/活动场景，建议补采"
 
         if hr_scenes:
             usable_for_hr = "是" if not unusable_hr else "否"
@@ -1287,9 +1501,11 @@ def build_subject_summary(records: List[core.Record]) -> List[Dict[str, Any]]:
             missing_polar_scenes="、".join(missing_polar),
             rest_verdict=type_verdict(rest),
             walk_verdict=type_verdict(walk),
+            activity_verdict=type_verdict(activities),
             shake_verdict=type_verdict(shake),
             rest_action=type_action(rest),
             walk_action=type_action(walk),
+            activity_action=type_action(activities),
             shake_action=type_action(shake),
             subject_verdict=subject_verdict,
             usable_for_hr=usable_for_hr,
@@ -1450,29 +1666,61 @@ def plot_subject_summary(subject: str, records: List[core.Record], out_path: str
 # 输出
 # ---------------------------------------------------------------------------
 
-RECORD_FIRST_COLUMNS = [
+RECORD_EXPORT_COLUMNS = [
+    # 身份与结论
     "subject", "scene", "scene_type_cn", "verdict", "action", "training_use",
-    "sample_tag", "sample_weight", "qc_score", "hardware_status", "hardware_score", "signal_status",
-    "signal_score", "signal_grade", "file_status", "core_file_status",
-    "polar_status", "original_duration_s",
-    "trim_start_s", "trim_end_s", "raw_duration_s", "trim_note", "fs_measured",
-    "usable_frac", "bad_window_frac", "ppg_score", "hr_observable_frac",
-    "ppg_peak_snr_median", "spectral_entropy_median", "acdc_median",
-    "coh_max_median", "gait_match_frac", "acc_max_abs_mg", "acc_mag_max_mg",
-    "acc_range_pct", "acc_plateau_frac", "hardware_reasons", "hardware_warnings",
-    "signal_reasons", "signal_warnings", "signal_notes", "reasons", "warnings",
-    "raw_file", "polar_file", "record_folder",
+    "sample_tag", "sample_weight", "qc_score",
+    "hardware_status", "hardware_score", "signal_status", "signal_score", "signal_grade",
+    "record_folder", "polar_status", "raw_file", "polar_file", "raw_format",
+    # 文件时长与时间丢失
+    "ring_file_duration_s", "ring_qc_duration_s", "polar_file_duration_s",
+    "ring_actual_duration_s", "time_missing_total_s",
+    "trim_start_s", "trim_end_s", "missing_samples", "time_loss_s",
+    "time_loss_frac", "time_gap_count", "time_short_gap_count",
+    "time_gap_max_s", "fs_measured", "n_windows",
+    "raw_rows", "raw_packets", "raw_start", "raw_end",
+    # 信号质量汇总
+    "usable_frac", "bad_window_frac", "ppg_score", "ppg_peak_snr_median",
+    "spectral_entropy_median", "acdc_median", "flat_frac_median", "coh_max_median",
+    "gait_match_frac", "hr_observable_frac", "hr_ratio_median", "hr_ratio_p25",
+    "hr_snr_median", "dom_within5_pct", "dom_within10_pct", "oracle_within5_pct",
+    "oracle_within10_pct", "oracle_err_median",
+    "impulse_frac", "impulse_window_count", "hf_noise_ratio_median",
+    "hf_noise_ratio_p90", "spike_count_median",
+    "acc_std_mg_median", "acc_rms_median", "ppg_acc_coherence_median", "motion_high_frac",
+    "ppg_peak_bpm_median", "acc_peak_hz_median", "psd_hr_bpm_median",
+    "acf_hr_bpm_median", "anc_psd_hr_bpm_median", "anc_energy_ratio_median",
+    # 原始数据完整性 / 硬件指标
+    "ppg_nan_frac", "acc_nan_frac", "saturation_frac", "freeze_frac", "freeze_max_s",
+    "time_bad_rows", "n_ts_negative", "n_ts_large",
+    "raw_green_std", "raw_green_unique", "acc_max_abs_mg", "acc_axis_max_mg",
+    "acc_mag_max_mg", "acc_range_pct", "acc_plateau_frac", "acc_mag_mean_mg",
+    "acc_full_scale_mg", "firmware_out_of_range_rows",
+    # Polar 对齐与金标
+    "polar_coverage_frac", "raw_minus_polar_s", "polar_samples", "polar_start",
+    "polar_t0_epoch", "polar_t1_epoch", "polar_hr_min", "polar_hr_max",
+    "polar_hr_mean", "polar_hr_nan", "polar_hr_zero",
+    # 诊断文本
+    "hardware_reasons", "hardware_warnings", "signal_reasons", "signal_warnings",
+    "issues",
 ]
 
 
+def record_export_row(rec: core.Record) -> Dict[str, Any]:
+    """导出用单条记录：只保留去重后的列，并统一三类文件时长字段。"""
+    s = dict(rec.summary or {})
+    s.setdefault("ring_file_duration_s", s.get("original_duration_s"))
+    s.setdefault("ring_qc_duration_s", s.get("raw_duration_s"))
+    if rec.polar is None:
+        s.setdefault("polar_file_duration_s", None)
+    else:
+        s.setdefault("polar_file_duration_s", s.get("polar_duration_s"))
+    return {col: s.get(col) for col in RECORD_EXPORT_COLUMNS}
+
+
 def records_frame(records: List[core.Record]) -> pd.DataFrame:
-    rows = [dict(r.summary or {}) for r in records]
-    df = pd.DataFrame(rows)
-    for col in RECORD_FIRST_COLUMNS:
-        if col not in df.columns:
-            df[col] = np.nan
-    rest = [c for c in df.columns if c not in RECORD_FIRST_COLUMNS]
-    return df[RECORD_FIRST_COLUMNS + rest]
+    rows = [record_export_row(r) for r in records]
+    return pd.DataFrame(rows, columns=RECORD_EXPORT_COLUMNS)
 
 
 def write_json_report(path: str, records: List[core.Record],
@@ -1550,7 +1798,7 @@ def write_json_report(path: str, records: List[core.Record],
                 "warnings": r.summary.get("signal_warnings"),
                 "notes": r.summary.get("signal_notes"),
             },
-            "summary": core.to_py(r.summary),
+            "summary": core.to_py(record_export_row(r)),
             "issues": core.to_py(r.issues),
         }
         if r.raw is not None:
@@ -1582,16 +1830,28 @@ def write_markdown_report(path: str, report: Dict[str, Any],
         f"不可用 **{o['n_unusable']}**")
     add(f"- 缺少 Polar：**{o['n_missing_polar']}** 条（不影响戒指数据评估，"
         f"仅 HR 金标准相关指标留空）")
+    time_losses = [as_float(r.summary.get("time_loss_s"), 0.0) for r in records]
+    n_time_loss = sum(1 for v in time_losses if v > 0.05)
+    if n_time_loss:
+        add(f"- 时间戳缺口（>1s）：**{n_time_loss}** 条记录存在估计丢数据，合计约 "
+            f"**{sum(time_losses):.1f} s**（最大单条 {max(time_losses):.1f} s）")
+    else:
+        add("- 时间戳缺口（>1s）：未发现明显丢数据")
     trim_starts = [as_float(r.summary.get("trim_start_s"), 0.0) for r in records]
     trim_ends = [as_float(r.summary.get("trim_end_s"), 0.0) for r in records]
-    qc_durs = [as_float(r.summary.get("raw_duration_s"), 0.0) for r in records]
+    qc_durs = [as_float(r.summary.get("ring_qc_duration_s",
+                                           r.summary.get("raw_duration_s")), 0.0)
+               for r in records]
     if trim_starts:
         s0, s1 = min(trim_starts), max(trim_starts)
         e0, e1 = min(trim_ends), max(trim_ends)
         d0, d1 = min(qc_durs), max(qc_durs)
         if abs(s0 - s1) < 0.5 and abs(e0 - e1) < 0.5:
-            add(f"- QC 区间：去掉前后各约 {s0:.0f} s；"
-                f"QC 使用中间 {d0:.0f}–{d1:.0f} s")
+            if s0 < 0.5 and e0 < 0.5:
+                add(f"- QC 区间：未裁剪；QC 使用完整 {d0:.0f}–{d1:.0f} s")
+            else:
+                add(f"- QC 区间：去掉前后各约 {s0:.0f} s；"
+                    f"QC 使用中间 {d0:.0f}–{d1:.0f} s")
         else:
             add(f"- QC 区间：去掉前 {s0:.0f}–{s1:.0f} s、后 {e0:.0f}–{e1:.0f} s；"
                 f"QC 使用中间 {d0:.0f}–{d1:.0f} s")
@@ -1628,6 +1888,14 @@ def write_markdown_report(path: str, report: Dict[str, Any],
     else:
         add("- **可用**：无")
 
+    impulse_recs = [r for r in records
+                    if (r.summary.get("impulse_frac") or 0.0) >= 0.20]
+    if impulse_recs:
+        add("")
+        add("- **脉冲/高频杂波重点记录**：" + "；".join(
+            f"`{_rec_label(r)}`（{float(r.summary.get('impulse_frac') or 0)*100:.0f}% 窗口）"
+            for r in impulse_recs))
+
     n_direct = sum(1 for r in records
                    if r.summary.get("training_use") == "可直接用于训练")
     n_hard = sum(1 for r in records
@@ -1660,16 +1928,16 @@ def write_markdown_report(path: str, report: Dict[str, Any],
             rows.append([
                 r["subject"], r["n_scenes"], r["n_usable"], r["n_watch"],
                 r["n_unusable"], r["n_missing_polar"],
-                r["rest_verdict"], r["walk_verdict"], r["shake_verdict"],
+                r["rest_verdict"], r["activity_verdict"], r["shake_verdict"],
                 r["subject_verdict"], r["recommendation"],
             ])
         add(md_table(["受试者", "场景", "可用", "需关注", "不可用", "缺Polar",
-                      "静息", "走路", "甩动", "结论", "建议"], rows))
+                      "静息", "活动", "甩动", "结论", "建议"], rows))
     else:
         add("未发现可处理的数据。")
     add("")
 
-    # 2. 场景明细
+    # 2. 场景明细（合并样本标签/权重，去掉重复的 2.1 表和重复的 fs/分项分数列）
     add("## 2. 场景级明细")
     add("")
     rows = []
@@ -1678,43 +1946,69 @@ def write_markdown_report(path: str, report: Dict[str, Any],
         rows.append([
             getattr(rec, "subject", ""), getattr(rec, "scene", rec.folder),
             s.get("scene_type_cn", ""),
-            fmt_num(s.get("raw_duration_s"), 0),
-            fmt_num(s.get("fs_measured"), 2),
+            fmt_num(s.get("ring_file_duration_s"), 1),
+            fmt_num(s.get("ring_qc_duration_s"), 1),
+            fmt_num(s.get("polar_file_duration_s"), 1) if rec.polar is not None else "—",
+            fmt_num(s.get("ring_actual_duration_s"), 1),
+            fmt_num(s.get("time_missing_total_s"), 1),
             STATUS_CN.get(str(s.get("hardware_status")), s.get("hardware_status")),
             STATUS_CN.get(str(s.get("signal_status")), s.get("signal_status")),
             s.get("verdict", ""), s.get("training_use", ""),
+            s.get("sample_tag", ""), fmt_num(s.get("sample_weight"), 2),
             fmt_num(s.get("qc_score"), 1),
-            fmt_num(s.get("hardware_score"), 1), fmt_num(s.get("signal_score"), 1),
             fmt_pct(s.get("usable_frac"), 0), fmt_num(s.get("ppg_score"), 0),
             fmt_num(s.get("ppg_peak_snr_median"), 1),
-            s.get("polar_status", ""), s.get("action", ""),
+            s.get("action", ""),
         ])
-    add(md_table(["受试者", "场景", "类型", "QC时长s", "fsHz", "硬件", "信号",
-                  "结论", "训练用途", "总分", "硬件分", "信号分", "可用窗口", "PPG分",
-                  "SNR", "Polar", "建议"], rows))
+    add(md_table(["受试者", "场景", "类型", "戒指时长s", "QC段时长s", "Polar时长s",
+                  "实际时长s", "丢失时长s",
+                  "硬件", "信号", "结论", "训练用途", "样本标签", "权重", "总分",
+                  "可用窗口", "PPG分", "SNR", "建议"], rows))
+    add("")
+    add("- `戒指时长s`：时间戳图中的完整时间跨度（首末时间差，含中间缺口）；"
+        "`实际时长s`：有效采样覆盖时长（样本数 / 采样率）；"
+        "`丢失时长s` = `戒指时长s - 实际时长s`（含所有缺口）；"
+        "`QC段时长s`：裁剪后 QC 段的时间跨度；`Polar时长s`：Polar 文件总时长，`—` 表示没有 Polar。")
+    add("- `低幅`：AC/DC 偏低或 PPG 质量得分偏低；`运动伪影`：PPG-ACC 相干性高或步态匹配窗口多；"
+        "`HR弱可观测`：有 Polar 时 HR 可观测窗口 <50%，或 HR 频带/主峰功率比 <0.10；"
+        "多个标签用 `+` 连接，训练时按 `权重（sample_weight）` 加权 L1/MSE。")
     add("")
 
-    # 2.1 样本标签与训练权重
-    add("### 2.1 样本标签与训练权重")
+    # 3. 时间戳完整性与丢数据检查
+    add("## 3. 时间戳完整性（丢数据检查）")
     add("")
-    tag_rows = []
+    rows = []
     for rec in records:
         s = rec.summary
-        tag_rows.append([
-            getattr(rec, "subject", ""), getattr(rec, "scene", rec.folder),
-            s.get("sample_tag", ""), fmt_num(s.get("sample_weight"), 2),
-            s.get("training_use", ""),
+        rows.append([
+            f"{getattr(rec, 'subject', '')} / {getattr(rec, 'scene', rec.folder)}",
+            fmt_num(s.get("time_loss_s"), 1),
+            fmt_pct(s.get("time_loss_frac"), 2),
+            fmt_num(s.get("time_gap_count"), 0),
+            fmt_num(s.get("time_short_gap_count"), 0),
+            fmt_num(s.get("time_gap_max_s"), 2),
+            fmt_num(s.get("missing_samples"), 0),
+            fmt_num(s.get("time_bad_rows"), 0),
+            fmt_num(s.get("n_ts_negative"), 0),
+            fmt_num(s.get("n_ts_large"), 0),
         ])
-    add(md_table(["受试者", "场景", "样本标签", "权重", "训练用途"], tag_rows))
+    add(md_table(["受试者 / 场景", ">1s丢失s", ">1s比例", "缺口次数>1s",
+                  "≤1s间隔次数", "最大缺口s", "缺失样本>1s",
+                  "时间戳坏行", "负步进", "大跳变"], rows))
     add("")
-    add("- `低幅`：AC/DC 偏低或 PPG 质量得分偏低；")
-    add("- `运动伪影`：PPG-ACC 相干性高或步态匹配窗口多；")
-    add("- `HR弱可观测`：有 Polar 时 HR 可观测窗口 <50%，或 HR 频带/主峰功率比 <0.10；")
-    add("- 多个标签用 `+` 连接；训练时可直接用 `sample_weight` 做加权 L1/MSE。")
+    add("- 第 2 节 `丢失时长s` 是完整时间跨度与有效采样时长之差（含 ≤1s 小间隔）；"
+        "本节只统计 >1s 的严重缺口用于硬件判定，两者口径不同。")
+    add("- 相邻样本间隔 ≤1s 视为可接受、不计入丢失；只有 >1s 才计入 `time_loss_s` / "
+        "`time_loss_frac` / `time_gap_count`（阈值 `hardware.time_gap_threshold_s`，默认 1.0s）。")
+    add("- `.dat/.bin` 按样本 `seq` 跳变、CSV 按实际时间戳间隔计算；"
+        "缺口次数为 >1s 的次数，最大缺口是单次缺失的最大时长。")
+    add("- 时间丢失超过 `hardware.max_packet_loss_frac`（默认 1%）告警、"
+        "超过 `packet_loss_fail_frac`（默认 5%）判硬件失败。")
+    add("- 每条记录的 `record_<...>_timestamp.png` 展示原始时间戳顺序与相邻间隔 Δ seconds（红色为 >1s 缺口）。")
     add("")
 
-    # 3. 硬件检查
-    add("## 3. 硬件层面检查")
+    # 4. 硬件检查
+    add("## 4. 硬件层面检查")
     add("")
     rows = []
     for rec in records:
@@ -1722,11 +2016,6 @@ def write_markdown_report(path: str, report: Dict[str, Any],
         rows.append([
             f"{getattr(rec, 'subject', '')} / {getattr(rec, 'scene', rec.folder)}",
             fmt_num(s.get("fs_measured"), 2),
-            fmt_num(s.get("raw_duration_s"), 0),
-            fmt_pct(s.get("missing_packet_frac"), 3),
-            fmt_num(s.get("time_bad_rows"), 0),
-            fmt_num(s.get("n_ts_negative"), 0),
-            fmt_num(s.get("n_ts_large"), 0),
             fmt_pct(s.get("ppg_nan_frac"), 2),
             fmt_pct(s.get("acc_nan_frac"), 2),
             fmt_pct(s.get("saturation_frac"), 2),
@@ -1738,8 +2027,7 @@ def write_markdown_report(path: str, report: Dict[str, Any],
             STATUS_CN.get(str(s.get("hardware_status")), s.get("hardware_status")),
             fmt_num(s.get("hardware_score"), 0),
         ])
-    add(md_table(["受试者 / 场景", "fsHz", "QC时长s", "丢包%", "时间戳坏行",
-                  "负步进", "大跳变", "PPG NaN%", "ACC NaN%", "PPG饱和%",
+    add(md_table(["受试者 / 场景", "fsHz", "PPG NaN%", "ACC NaN%", "PPG饱和%",
                   "冻结s", "ACC峰值mg", "模长maxmg", "量程%", "平台%", "硬件", "得分"], rows))
     add("")
     add(f"- `ACC 量程%` 按配置的满量程 `{report['config'].get('hardware', {}).get('acc_full_scale_mg', 16000)} mg` 计算；"
@@ -1750,8 +2038,8 @@ def write_markdown_report(path: str, report: Dict[str, Any],
     add("- 固件预检只用于定位越界行，不直接判硬件失败。")
     add("")
 
-    # 4. 信号质量
-    add("## 4. 信号质量检查")
+    # 5. 信号质量
+    add("## 5. 信号质量检查")
     add("")
     rows = []
     for rec in records:
@@ -1784,26 +2072,13 @@ def write_markdown_report(path: str, report: Dict[str, Any],
         "此时只看戒指自身信号质量。")
     add("")
 
-    # 5. 缺失 Polar
-    add("## 5. 缺少 Polar 金标的记录")
-    add("")
-    if missing_polar:
-        for item in missing_polar:
-            add(f"- `{item}`")
-        add("")
-        add("这些记录已正常完成戒指数据评估；建议补导 Polar 后再比较 HR 误差。")
-    else:
-        add("所有记录都有可用 Polar。")
-    add("")
-
-    # 6. 需要关注 / 复测的记录
+    # 6. 需要关注 / 复测的记录（缺少 Polar 已在顶部和时长列体现，不再逐条重复）
     add("## 6. 告警与复测建议")
     add("")
     any_issue = False
     for rec in records:
         s = rec.summary
-        if (s.get("hardware_status") == "PASS" and s.get("signal_status") == "PASS"
-                and s.get("file_status") == "PASS" and rec.polar is not None):
+        if s.get("hardware_status") == "PASS" and s.get("signal_status") == "PASS":
             continue
         any_issue = True
         add(f"### {getattr(rec, 'subject', '')} / {getattr(rec, 'scene', rec.folder)}")
@@ -1820,46 +2095,28 @@ def write_markdown_report(path: str, report: Dict[str, Any],
             add(f"- 信号失败项：{s.get('signal_reasons')}")
         if s.get("signal_warnings"):
             add(f"- 信号告警：{s.get('signal_warnings')}")
-        if s.get("signal_notes"):
-            add(f"- 说明：{s.get('signal_notes')}")
         add("")
     if not any_issue:
-        add("所有记录硬件和信号质量均通过；有 Polar 的记录也通过金标准检查。")
+        add("所有记录的硬件和信号质量均通过。")
         add("")
 
-    # 7. 受试者行动清单
-    add("## 7. 受试者行动清单")
-    add("")
-    for r in subject_rows:
-        add(f"### {r['subject']}")
-        add("")
-        add(f"- 静息：{r['rest_verdict']}"
-            + (f"（{r['rest_action']}）" if r["rest_action"] else ""))
-        add(f"- 走路：{r['walk_verdict']}"
-            + (f"（{r['walk_action']}）" if r["walk_action"] else ""))
-        add(f"- 甩动：{r['shake_verdict']}"
-            + (f"（{r['shake_action']}）" if r["shake_action"] else ""))
-        add(f"- 可用于 HR 分析：**{r['usable_for_hr']}**")
-        add(f"- 结论：**{r['subject_verdict']}**")
-        add(f"- 建议：{r['recommendation']}")
-        if r["missing_polar_scenes"]:
-            add(f"- 缺少 Polar：{r['missing_polar_scenes']}")
-        add("")
-
-    # 8. 输出文件
-    add("## 8. 输出文件")
+    # 7. 输出文件
+    add("## 7. 输出文件")
     add("")
     add("```text")
     add("qc_report.md                 本报告")
-    add("qc_summary.csv               每条记录一行")
+    add("qc_summary.csv               每条记录一行（已去掉重复列，含戒指/Polar 文件时长）")
     add("qc_subject_summary.csv       每个受试者一行")
     add("qc_summary.json              结构化结果")
     add("qc_summary.xlsx              Excel 多工作表（openpyxl 或 xlsxwriter）")
     add("qc_windows/                  每条记录的逐窗口 QC 指标")
-    add("qc_plots/                    8 面板 overview、spectrogram、数据集/受试者汇总图")
+    add("qc_plots/                    overview、timestamp、数据集/受试者汇总图（不生成时频图）")
     add("```")
     add("")
-    add("## 9. 判读标准（默认值）")
+    add("- 文件时长列：`ring_file_duration_s`（戒指原始文件时长）、"
+        "`ring_qc_duration_s`（裁剪后 QC 段时长）、`polar_file_duration_s`（Polar 文件时长）。")
+    add("")
+    add("## 8. 判读标准（默认值）")
     add("")
     add("| 项目 | 通过 | 关注 | 失败 |")
     add("|---|---|---|---|")
@@ -1928,6 +2185,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     os.makedirs(win_dir, exist_ok=True)
     if cfg.make_plots:
         os.makedirs(plot_dir, exist_ok=True)
+        # 清理旧版本/旧记录遗留的图，确保 qc_plots 只保留本次生成的结果
+        stale_patterns = ("record_*.png", "dataset_summary.png",
+                          "subject_*_summary.png", "*_spectrogram.png")
+        for pattern in stale_patterns:
+            for stale in glob.glob(os.path.join(plot_dir, pattern)):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
 
     print(f"[QC] config : {cfg.config_path or '(none)'}")
     print(f"[QC] root   : {cfg.root}")
@@ -1976,6 +2242,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         for rec in records:
             try:
                 plot_paths.extend(core.plot_record(rec, cfg, plot_dir))
+                plot_paths.extend(core.plot_timestamp(rec, cfg, plot_dir))
             except Exception as exc:
                 rec.issues.append(core._issue("INFO", "PLOT_FAILED", f"绘图失败：{exc}"))
         try:
@@ -2001,6 +2268,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary_csv = os.path.join(cfg.out_dir, "qc_summary.csv")
     df.to_csv(summary_csv, index=False, encoding="utf-8-sig")
 
+    # 窗口特征字典：区分 HR v1.2 共享特征与 QC 专用指标。
+    window_cols = []
+    for rec in records:
+        if rec.windows is not None and not rec.windows.empty:
+            window_cols = list(rec.windows.columns)
+            break
+    manifest = [
+        {"feature": name,
+         "source": ("HR_v1.2_shared" if name in core.HRV12_FEATURE_NAMES
+                    else "QC_v2"),
+         "file": "qc_windows/*.csv"}
+        for name in window_cols
+    ]
+    pd.DataFrame(manifest).to_csv(
+        os.path.join(cfg.out_dir, "qc_feature_manifest.csv"),
+        index=False, encoding="utf-8-sig",
+    )
+
     subject_df = pd.DataFrame(subject_rows)
     subject_csv = os.path.join(cfg.out_dir, "qc_subject_summary.csv")
     subject_df.to_csv(subject_csv, index=False, encoding="utf-8-sig")
@@ -2022,9 +2307,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         with pd.ExcelWriter(xlsx_path, engine=excel_engine) as writer:
             df.to_excel(writer, sheet_name="records", index=False)
             subject_df.to_excel(writer, sheet_name="subjects", index=False)
-            hw_cols = [c for c in ["subject", "scene", "hardware_status", "hardware_score",
-                                   "raw_duration_s", "fs_measured", "missing_packet_frac",
-                                   "saturation_frac", "freeze_max_s", "acc_max_abs_mg",
+            hw_cols = [c for c in ["subject", "scene", "ring_file_duration_s",
+                                   "ring_qc_duration_s", "polar_file_duration_s",
+                                   "ring_actual_duration_s", "time_missing_total_s",
+                                   "missing_samples", "time_loss_s",
+                                   "time_loss_frac", "time_gap_count",
+                                   "time_short_gap_count", "time_gap_max_s",
+                                   "hardware_status", "hardware_score",
+                                   "fs_measured", "saturation_frac",
+                                   "freeze_max_s", "acc_max_abs_mg",
                                    "acc_mag_max_mg", "acc_range_pct", "acc_plateau_frac",
                                    "hardware_reasons", "hardware_warnings"] if c in df.columns]
             df[hw_cols].to_excel(writer, sheet_name="hardware", index=False)
@@ -2034,8 +2325,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     "spectral_entropy_median", "acdc_median",
                                     "coh_max_median", "gait_match_frac",
                                     "hr_observable_frac", "hr_ratio_median",
-                                    "signal_reasons", "signal_warnings",
-                                    "signal_notes"] if c in df.columns]
+                                    "signal_reasons", "signal_warnings"] if c in df.columns]
             df[sig_cols].to_excel(writer, sheet_name="signal", index=False)
     except Exception as exc:
         print(f"[QC] Excel 写出失败（可忽略）：{exc}")
@@ -2044,6 +2334,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("[QC] wrote:")
     print(f"  summary_csv : {summary_csv}")
     print(f"  subject_csv : {subject_csv}")
+    print(f"  feature_lst : {os.path.join(cfg.out_dir, 'qc_feature_manifest.csv')}")
     print(f"  summary_json: {json_path}")
     print(f"  report_md   : {md_path}")
     if xlsx_path:
