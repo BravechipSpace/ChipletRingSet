@@ -1,10 +1,10 @@
 {
   "paths": {
-    "input_root": "E:\\PycharmProjects\\SleepStage\\data", // 输入数据根目录，必须使用绝对路径（该目录下可包含多组受试者数据）
-    "report_output_dir": "E:\\PycharmProjects\\SleepStage\\data" // QC 报告保存目录，必须使用绝对路径
+    "input_root": "E:\\Data\\ChipletRingSet\\Sleep\\data\\P01", // 输入数据根目录，必须使用绝对路径（该目录下可包含多组受试者数据）
+    "report_output_dir": "E:\\PycharmProjects\\SleepStage\\Sleep_QC_Algorithm\\P01" // QC 报告保存目录，必须使用绝对路径
   },
   "input": {
-    "subject_folders": "immediate_subfolders", // 数据目录扫描方式
+    "subject_folders": "recursive", // 数据目录扫描方式：recursive=递归查找所有直接包含匹配 CSV 的文件夹；immediate_subfolders=仅一级子目录
     "file_pattern": "010203040506_*.csv", // 待处理 CSV 文件名匹配模式
     "encoding": "utf-8-sig", // 文件读取或报告写入编码
     "delimiter": ",", // CSV 分隔符
@@ -31,7 +31,7 @@
     "per_second_count_tolerance_fraction": 0.10, // 每秒点数相对标称值的容差；50Hz 下 0.10 表示 45-55 点算容差内
     "non_nominal_seconds_warning_pct": 10.0, // 非标称秒（每秒点数偏离标称值超过容差）占比超过此值时告警
     "enforce_non_nominal_seconds": false, // 是否把非标称秒告警计入可用性判定；false 时只告警不拒绝
-    "minimum_completeness_pct": 95.0, // 总体完整度低于此值时判为数据完整性不合格
+    "minimum_completeness_pct": 85.0, // 总体完整度低于此值时判为数据完整性不合格
     "timestamp_valid_window_hours": 36.0, // 以中位时间为基准，超出此窗口视为异常时间戳（如 1970/2106）
     "session_gap_hours": 2.0, // 时间戳间隔超过此值时视为不同时间簇；只保留行数最多的主记录，排除孤立片段
     "max_analysis_span_hours": 72.0, // 过滤后有效跨度上限；超过时直接报错，避免分配超大数组

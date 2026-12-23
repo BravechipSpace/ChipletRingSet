@@ -76,14 +76,27 @@ argparse、csv、json、math、sys、time、datetime、pathlib 等其余模块�
 
 五、输入数据目录结构
 --------------------
-默认 input.subject_folders 为 immediate_subfolders。程序会扫描 input_root 下的每个一级子目录，并在每个被试目录中查找符合 file_pattern 的 CSV 文件。例如：
+input.subject_folders 支持两种扫描方式：
 
-  输入根目录/
-    114-王建国-E158/
-      010203040506_001.csv
-      010203040506_002.csv
-    115-李维珍-8E9A/
-      010203040506_001.csv
+- recursive（默认，推荐）：递归遍历 input_root 下所有层级，凡“直接包含匹配 file_pattern 的 CSV”的文件夹都作为一个独立数据组；不含匹配 CSV 的目录（例如 PSG 目录）自动跳过。报告组名为相对 input_root 的路径，例如 `01_汪前想/晚睡/1A1F_右_FileList`。
+- immediate_subfolders：只扫描 input_root 下的一级子目录（兼容旧行为）。
+
+例如目录：
+
+  睡眠数据-委外/
+    01_汪前想/
+      午睡/
+        2820_左_FileList/
+          010203040506_*.csv
+      晚睡/
+        1A1F_右_FileList/
+          010203040506_*.csv
+    02_邢文芹/
+      晚睡/
+        969F_右_FileList/
+          010203040506_*.csv
+
+recursive 会找到 `01_汪前想/午睡/2820_左_FileList`、`01_汪前想/晚睡/1A1F_右_FileList`、`02_邢文芹/晚睡/969F_右_FileList` 等所有含匹配 CSV 的目录；同一目录里的多个 CSV 仍按文件名顺序自动拼接。
 
 每个 CSV 至少需要包含配置中指定的时间戳列。ACC 和 PPG 列应按配置提供；缺少的信号列会影响相应指标或完整性判断。
 
@@ -128,9 +141,14 @@ qc_config.json 中 acc、ppg、windows 和 data_integrity 区域还包含滤波�
     睡眠数据QC报告_年月日时分/
       睡眠数据QC报告_年月日时分.txt
       <组名>_signals.png
+      <组名>_sample_rate.png
       <组名>_timestamps.png
       <组名>_ppg_zoom.png
       图像说明.txt
+
+报告顶部汇总表：
+- 【各组概览】表包含：组名、时间、时长、完整度、最佳通道、green分数、说明、PSG、PSG开始、PSG结束、PSG时长、PSG帧数。
+- PSG 自动从 `<session>/PSG/` 下查找 `睡眠分期.txt`，取首帧开始到尾帧结束；没有 PSG 时 PSG 列写“无”，其余 PSG 列写“-”。
 
 图像说明：
 - <组名>_signals.png：3 个 PPG 原始波形（green/red/ir 分开展示，未归一化、未加粗）+ ACC 合加速度，共 4 个子图；右侧附各通道指标摘要。
@@ -151,7 +169,7 @@ qc_config.json 中 acc、ppg、windows 和 data_integrity 区域还包含滤波�
 八、常见问题
 ------------
 1. 提示找不到输入根目录：检查 paths.input_root 是否写成存在的绝对路径。
-2. 提示没有匹配的 CSV 文件：检查被试目录层级和 input.file_pattern。
+2. 提示没有匹配的 CSV 文件：检查 input.file_pattern；如果数据在多层子目录下，把 input.subject_folders 设为 recursive（默认已设置）。
 3. 提示缺少时间列：检查 input.timestamp_column 或 input.column_aliases 是否覆盖了实际表头（例如 beijing_time）。
 4. 提示找不到 numpy 或 scipy：激活运行脚本的 Python 环境，再执行 python -m pip install numpy scipy。
 5. 中文乱码：检查 input.encoding；报告编码默认 utf-8-sig，可用常见文本编辑器打开。
@@ -159,5 +177,6 @@ qc_config.json 中 acc、ppg、windows 和 data_integrity 区域还包含滤波�
 7. MemoryError（如 Unable to allocate 32.0 GiB）：通常是时间戳混入 1970/2106 等异常值导致跨度极大。本版会按 timestamp_valid_window_hours 自动排除异常行；若仍出现，检查原始 time 列，并确认 max_analysis_span_hours 没有被设得过大。
 8. IBI 异常率特别高（如 30–40%）：多数是 PPG 极性翻转错误。本版会同时尝试正/反极性，按 IBI 规整度自动选峰（polarity_selection=true）；若仍高，检查该通道质量或改用最佳通道。
 9. 时间范围横跨 20 小时、完整度很低：目录里可能夹带少量孤立时间戳。本版按 session_gap_hours 保留行数最多的主记录，并报告“时间簇”和已排除行数；如需分析多个独立时段，请拆分目录或调整 session_gap_hours。
+10. 处理失败 OSError: [Errno 22] Invalid argument：常见于异常时间戳（如 1970-01-01 00:00 本地时间，在 Windows 下是负 Unix 时间）转 datetime 时失败。本版已对时间格式化做保护，异常范围会显示为“异常时间戳(...)”；若仍出现，请检查原始 time 列。
 
 如需协助排查，请一并提供报错全文、qc_config.json（注意移除不应共享的路径信息）及对应 CSV 表头。

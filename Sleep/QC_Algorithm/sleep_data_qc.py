@@ -11,6 +11,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 import time
 from datetime import datetime, timedelta
@@ -224,10 +225,14 @@ def _read_subject(folder: Path, cfg: dict[str, Any]) -> tuple[dict[str, np.ndarr
                 # 检查单个 CSV 的有效时间戳日期，识别设备时间回退到默认日期的情况。
                 if file_valid_timestamps:
                     from zoneinfo import ZoneInfo
-                    file_dates = {
-                        datetime.fromtimestamp(ts / 1000.0, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
-                        for ts in file_valid_timestamps
-                    }
+                    tz = ZoneInfo("Asia/Shanghai")
+                    file_dates = set()
+                    for ts in file_valid_timestamps:
+                        try:
+                            file_dates.add(datetime.fromtimestamp(ts / 1000.0, tz).strftime("%Y-%m-%d"))
+                        except (OSError, OverflowError, ValueError):
+                            # 1970-01-01 00:00 本地时间在 Windows 上是负 Unix 时间，无法 fromtimestamp。
+                            file_dates.add("异常时间戳")
                     abnormal_dates = sorted(
                         date_text for date_text in file_dates
                         if date_text[:4] != "2026"
@@ -1137,7 +1142,10 @@ def _format_subject(name: str, integrity: dict[str, Any], ppg_results: dict[str,
     from zoneinfo import ZoneInfo
     tz = ZoneInfo("Asia/Shanghai")
     def _fmt_ms(ms):
-        return datetime.fromtimestamp(ms / 1000.0, tz).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            return datetime.fromtimestamp(ms / 1000.0, tz).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            return f"异常时间戳({ms / 1000.0:.0f}s)"
 
     start_ms = integrity.get("analysis_start_ms", math.nan)
     end_ms = integrity.get("analysis_end_ms", math.nan)
@@ -1209,9 +1217,8 @@ def _format_subject(name: str, integrity: dict[str, Any], ppg_results: dict[str,
     if integrity["gap_count"]:
         lines.append(f"  时间断层警告: 共 {integrity['gap_count']} 处超过 {gap_cfg['timestamp_gap_warning_sec']} 秒")
         for t0, t1, dt in integrity["gap_examples"]:
-            from zoneinfo import ZoneInfo
-            a = datetime.fromtimestamp(t0 / 1000, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
-            b = datetime.fromtimestamp(t1 / 1000, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
+            a = _fmt_ms(t0)
+            b = _fmt_ms(t1)
             lines.append(f"    缺失: {a} 到 {b} (时长: {dt:.1f} 秒)")
     for channel, r in ppg_results.items():
         baseline = r["baseline"]
@@ -1518,9 +1525,140 @@ def save_subject_plots(name: str, clean_data: dict[str, np.ndarray], integrity: 
             plt.close(fig)
 
 
+def _parse_psg_datetime(text: str):
+    s = text.strip().replace("/", "-").replace("T", " ")
+    try:
+        return datetime.fromisoformat(s)
+    except ValueError:
+        try:
+            return datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+
+
+def _find_psg_for_folder(folder: Path) -> dict[str, Any]:
+    """在 <session>/PSG/ 下查找 睡眠分期.txt，取首帧开始到尾帧结束。"""
+    psg_dir = folder.parent / "PSG"
+    result = {"present": False, "parsed": False, "path": "", "start": None, "end": None,
+              "duration_h": math.nan, "frames": 0}
+    if not psg_dir.is_dir():
+        return result
+    candidates = sorted(psg_dir.rglob("睡眠分期.txt"))
+    if not candidates:
+        candidates = sorted(psg_dir.rglob("*睡眠分期*.txt"))
+    if not candidates:
+        return result
+    preferred = [p for p in candidates if p.parent.name == "睡眠分期"]
+    path = preferred[0] if preferred else candidates[0]
+    result["present"] = True
+    result["path"] = str(path)
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return result
+    pattern = re.compile(
+        r'(\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}:\d{2})\s*(?:至|到|~)\s*'
+        r'(\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}:\d{2})'
+    )
+    matches = pattern.findall(text)
+    if not matches:
+        return result
+    starts = [dt for a, _ in matches if (dt := _parse_psg_datetime(a)) is not None]
+    ends = [dt for _, b in matches if (dt := _parse_psg_datetime(b)) is not None]
+    if not starts or not ends:
+        return result
+    start = min(starts)
+    end = max(ends)
+    result.update({
+        "parsed": True,
+        "start": start,
+        "end": end,
+        "duration_h": (end - start).total_seconds() / 3600.0,
+        "frames": len(matches),
+    })
+    return result
+
+
+def _display_width(text: str) -> int:
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(text))
+
+
+def _pad_cell(text: str, width: int) -> str:
+    s = str(text)
+    return s + " " * max(0, width - _display_width(s))
+
+
+def _format_summary_table(rows: list[dict[str, Any]]) -> str:
+    """生成报告顶部的各组概览表（含 PSG 时间）。"""
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo("Asia/Shanghai")
+
+    def _ms_to_text(ms):
+        if ms is None or not np.isfinite(ms):
+            return "-"
+        try:
+            return datetime.fromtimestamp(ms / 1000.0, tz).strftime("%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return "异常"
+
+    def _dt_to_text(dt):
+        return dt.strftime("%m-%d %H:%M") if isinstance(dt, datetime) else "-"
+
+    headers = ["组名", "时间", "时长", "完整度", "最佳通道", "green分数", "说明",
+               "PSG", "PSG开始", "PSG结束", "PSG时长", "PSG帧数"]
+    table_rows = []
+    for row in rows:
+        psg = row.get("psg") or {}
+        if psg.get("present"):
+            psg_flag = "有"
+            if psg.get("parsed"):
+                psg_start = _dt_to_text(psg.get("start"))
+                psg_end = _dt_to_text(psg.get("end"))
+                psg_dur = f"{psg['duration_h']:.2f}h"
+                psg_frames = str(psg.get("frames", "-"))
+            else:
+                psg_start = psg_end = psg_dur = psg_frames = "-"
+        else:
+            psg_flag = "无"
+            psg_start = psg_end = psg_dur = psg_frames = "-"
+        start_ms = row.get("start_ms", math.nan)
+        end_ms = row.get("end_ms", math.nan)
+        time_text = f"{_ms_to_text(start_ms)} → {_ms_to_text(end_ms)}"
+        dur = row.get("duration_h", math.nan)
+        comp = row.get("completeness", math.nan)
+        green = row.get("green_score", math.nan)
+        cells = [
+            row.get("name", "-"),
+            time_text,
+            f"{dur:.2f}h" if np.isfinite(dur) else "-",
+            f"{comp:.2f}%" if np.isfinite(comp) else "-",
+            row.get("best_channel") or "-",
+            f"{green:.2f}" if np.isfinite(green) else "-",
+            row.get("note", "-"),
+            psg_flag, psg_start, psg_end, psg_dur, psg_frames,
+        ]
+        table_rows.append([str(c) for c in cells])
+    widths = []
+    for i, header in enumerate(headers):
+        width = _display_width(header)
+        for r in table_rows:
+            width = max(width, _display_width(r[i]))
+        widths.append(width)
+    header_line = " | ".join(_pad_cell(headers[i], widths[i]) for i in range(len(headers)))
+    sep_line = "-+-".join("-" * widths[i] for i in range(len(headers)))
+    body = [" | ".join(_pad_cell(r[i], widths[i]) for i in range(len(headers))) for r in table_rows]
+    return "\n".join([
+        header_line, sep_line, *body, "",
+        "说明：green分数为 greenData 综合分；PSG时间为 睡眠分期.txt 首帧开始到尾帧结束。",
+    ])
+
+
 def process_subject(folder: Path, cfg: dict[str, Any],
-                    plot_dir: Path | None = None) -> tuple[str, bool, str]:
+                    plot_dir: Path | None = None,
+                    name: str | None = None) -> tuple[str, bool, str, dict[str, Any]]:
     """处理单个被试：读数据、算指标、选最佳 PPG 通道并判定是否可用。"""
+    display_name = str(name) if name else folder.name
     icfg = cfg["input"]
     stage_times: dict[str, float] = {}
     stage_started = time.perf_counter()
@@ -1555,7 +1693,7 @@ def process_subject(folder: Path, cfg: dict[str, Any],
                           [clean_data[c] for c in acc_cols[:3]], fs, cfg)
         stage_times["ACC"] = time.perf_counter() - stage_started
         acc_score = acc["quality_score"]
-    report = _format_subject(folder.name, integrity, ppg_results, best_channel, best_score,
+    report = _format_subject(display_name, integrity, ppg_results, best_channel, best_score,
                              acc, cfg["data_integrity"], cfg["acc"])
     # 阶段耗时用于确认优化是否生效，并区分数据读取、PPG 三通道和 ACC 的占比。
     timing_lines = ["", "【阶段耗时】"]
@@ -1570,11 +1708,11 @@ def process_subject(folder: Path, cfg: dict[str, Any],
     if plot_dir is not None and cfg["report"].get("generate_plots", True):
         try:
             plot_dir.mkdir(parents=True, exist_ok=True)
-            save_subject_plots(folder.name, clean_data, integrity, ppg_results, acc,
+            save_subject_plots(display_name, clean_data, integrity, ppg_results, acc,
                                best_channel, best_score, plot_dir, cfg)
         except Exception as exc:
             report += f"\n[绘图警告] {type(exc).__name__}: {exc}\n"
-            print(f"[绘图警告] {folder.name}: {exc}", file=sys.stderr, flush=True)
+            print(f"[绘图警告] {display_name}: {exc}", file=sys.stderr, flush=True)
     available = (best_score >= cfg["ppg"]["availability_min_score"] and
                  acc_score >= cfg["acc"]["availability_min_score"] and integrity["is_valid"])
     if not integrity["is_valid"]:
@@ -1594,10 +1732,27 @@ def process_subject(folder: Path, cfg: dict[str, Any],
     if per_second and not per_second.get("non_nominal_is_ok", True):
         integrity_warning = f", 完整性告警: 非标称秒 {per_second['non_nominal_ratio_pct']:.2f}%"
     if available:
-        summary = f"{folder.name} ({best_channel}{integrity_warning})"
+        summary = f"{display_name} ({best_channel}{integrity_warning})"
     else:
-        summary = f"{folder.name} ({reason or '读取异常'})"
-    return report, available, summary
+        summary = f"{display_name} ({reason or '读取异常'})"
+    psg = _find_psg_for_folder(folder)
+    green_score = ppg_results.get("greenData", {}).get("quality_score", math.nan)
+    if available:
+        note = "可用" + ("（完整性告警）" if integrity_warning else "")
+    else:
+        note = f"不可用：{reason or '读取异常'}"
+    details = {
+        "name": display_name,
+        "start_ms": integrity.get("analysis_start_ms", math.nan),
+        "end_ms": integrity.get("analysis_end_ms", math.nan),
+        "duration_h": integrity.get("duration_hours", math.nan),
+        "completeness": integrity.get("sample_completeness", math.nan),
+        "best_channel": best_channel or "-",
+        "green_score": green_score,
+        "note": note,
+        "psg": psg,
+    }
+    return report, available, summary, details
 
 
 def run(config_path: Path) -> Path:
@@ -1608,14 +1763,30 @@ def run(config_path: Path) -> Path:
     output_dir = Path(cfg["paths"]["report_output_dir"])
     if not root.is_dir():
         raise FileNotFoundError(f"输入根目录不存在：{root}")
-    if cfg["input"].get("subject_folders") == "immediate_subfolders":
+    folder_mode = cfg["input"].get("subject_folders", "immediate_subfolders")
+    pattern = cfg["input"]["file_pattern"]
+    if folder_mode == "immediate_subfolders":
         folders = sorted(p for p in root.iterdir() if p.is_dir())
+    elif folder_mode in ("recursive", "recursive_leaf_folders"):
+        # 递归遍历所有层级，只保留“直接包含匹配 CSV”的文件夹。
+        candidates = [root] + sorted(p for p in root.rglob("*") if p.is_dir())
+        folders = []
+        for candidate in candidates:
+            try:
+                if any(f.is_file() for f in candidate.glob(pattern)):
+                    folders.append(candidate)
+            except OSError:
+                continue
+        folders = sorted(set(folders), key=lambda p: "" if p == root else p.relative_to(root).as_posix())
     else:
-        raise ValueError("当前仅支持 input.subject_folders=immediate_subfolders")
+        raise ValueError("input.subject_folders 仅支持 immediate_subfolders 或 recursive")
     if not folders:
+        if folder_mode in ("recursive", "recursive_leaf_folders"):
+            raise FileNotFoundError(f"输入目录下未找到包含 {pattern} 的文件夹：{root}")
         raise FileNotFoundError(f"输入目录下未找到被试子文件夹：{root}")
 
     available, unavailable = [], []
+    table_rows: list[dict[str, Any]] = []
     stamp = datetime.now().astimezone().strftime("%Y%m%d%H%M")
     prefix = cfg["report"]["filename_prefix"]
     report_dir = output_dir / f"{prefix}_{stamp}"
@@ -1653,6 +1824,9 @@ def run(config_path: Path) -> Path:
         "总耗时：[SUMMARY_ELAPSED]",
         "结束时间：[SUMMARY_FINISHED]",
         "========================================================",
+        "【各组概览】",
+        "[SUMMARY_TABLE]",
+        "========================================================",
         "【指标口径】",
         "  滑窗类（检测率/PPI/运动伪影/动态活动）：30s 窗、5s 步，报告为窗口均值/比例",
         "  整段类（IBI/DC-SNR/尖峰率/冻结）：整段信号",
@@ -1668,24 +1842,42 @@ def run(config_path: Path) -> Path:
         report_file.flush()
 
         for i, folder in enumerate(folders, 1):
-            print(f"正在处理 ({i}/{len(folders)}): {folder.name}", flush=True)
+            if folder_mode == "immediate_subfolders":
+                display_name = folder.name
+            elif folder == root:
+                display_name = root.name
+            else:
+                display_name = folder.relative_to(root).as_posix()
+            print(f"正在处理 ({i}/{len(folders)}): {display_name}", flush=True)
             subject_started = time.perf_counter()
             try:
-                section, ok, summary = process_subject(folder, cfg, report_dir)
+                section, ok, summary, details = process_subject(folder, cfg, report_dir, name=display_name)
                 available_list = available if ok else unavailable
                 available_list.append(summary)
+                table_rows.append(details)
             except Exception as exc:
                 # 单个被试失败时将错误写入报告并继续下一组，便于集中排查。
-                section = f"\n\n[警告] {folder.name} 处理失败: {type(exc).__name__}: {exc}\n"
-                unavailable.append(f"{folder.name} (读取异常)")
-                print(f"处理失败 {folder.name}: {exc}", file=sys.stderr, flush=True)
+                section = f"\n\n[警告] {display_name} 处理失败: {type(exc).__name__}: {exc}\n"
+                unavailable.append(f"{display_name} (读取异常)")
+                print(f"处理失败 {display_name}: {exc}", file=sys.stderr, flush=True)
+                table_rows.append({
+                    "name": display_name,
+                    "start_ms": math.nan,
+                    "end_ms": math.nan,
+                    "duration_h": math.nan,
+                    "completeness": math.nan,
+                    "best_channel": "-",
+                    "green_score": math.nan,
+                    "note": f"不可用：读取异常({type(exc).__name__})",
+                    "psg": _find_psg_for_folder(folder),
+                })
 
             # 处理时间在报告中和控制台各记录一次；perf_counter 用于精确测量耗时。
             elapsed = time.perf_counter() - subject_started
             section += f"\n本组处理耗时：{elapsed:.2f} 秒\n"
             report_file.write(section)
             report_file.flush()
-            print(f"已完成 ({i}/{len(folders)}): {folder.name}，耗时 {elapsed:.2f} 秒", flush=True)
+            print(f"已完成 ({i}/{len(folders)}): {display_name}，耗时 {elapsed:.2f} 秒", flush=True)
 
     # 最初报告顶部保留固定占位符，批处理期间各组结果仍持续追加并可查看。
     # 全部完成后一次性替换占位符，令全局汇总最终显示在报告最上方。
@@ -1700,6 +1892,7 @@ def run(config_path: Path) -> Path:
     report_text = report_text.replace("[SUMMARY_UNAVAILABLE]", unavailable_text, 1)
     report_text = report_text.replace("[SUMMARY_ELAPSED]", f"{total_elapsed:.2f} 秒", 1)
     report_text = report_text.replace("[SUMMARY_FINISHED]", finished_text, 1)
+    report_text = report_text.replace("[SUMMARY_TABLE]", _format_summary_table(table_rows), 1)
     report_path.write_text(report_text, encoding=encoding)
 
     # 包含最终写回汇总部分的时间，作为控制台打印的批次总耗时。
