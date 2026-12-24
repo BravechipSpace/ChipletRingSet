@@ -1,0 +1,1 @@
+﻿复核优先级,复核类型,subject_id,scenario_id,scenario_name,session_id,relative_path,start_sec,end_sec,原始CSV起始行,原始CSV结束行,相邻复核窗口组,触发指标数,触发指标,触发详情,判读提示,普通阈值事件,连续判定跨度秒,best_ppg_channel,best_ppg_vote_count,acf_reference_channel,当前触发,处理参数
