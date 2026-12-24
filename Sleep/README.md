@@ -88,7 +88,6 @@ PSG 通道以实际设备配置为准，通常包括 EEG、EOG、EMG、ECG、呼
 
 | 文件/目录 | 内容 | 主要字段/说明 |
 |---|---|---|
-| `PSG原始数据/*.edf.converted.edf` | PSG 原始波形 | EDF 格式，通道以设备配置为准 |
 | `PSG标注数据/PSG标注数据/stage.csv` | 睡眠分期 | `stage` |
 | `PSG标注数据/PSG标注数据/events.csv` | 睡眠事件 | `start_s, end_s, code, channelId, name, auto` |
 | `PSG标注数据/PSG标注数据/indices.csv` | 睡眠/HRV 指标 | `name, value, label` |
