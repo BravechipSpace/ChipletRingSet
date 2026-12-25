@@ -1,6 +1,6 @@
 # 勇芯智能戒指多模态健康数据集（ChipletRingSet）
 
-> 版本：`v1.1.0-draft` · 更新：2026-12-17
+> 版本：`v1.1.0` · 更新：2026-12-25
 >
 > 数据许可：CC BY 4.0  · 代码许可：MIT
 >
@@ -22,20 +22,20 @@ ChipletRingSet 是面向智能戒指算法研发的多模态健康数据集。�
 |---|---|---|---|---|---|
 | [睡眠](Sleep/README.md) | 睡眠分期、入睡/出睡检测、假睡眠抑制 | PPG、ACC、温度 | PSG 标签 | 夜间睡眠、睡前玩手机、白天办公、午睡 | 双戒指（左+右） |
 | [心率](HeartRate/README.md) | 静息/运动 HR、HRV、运动伪影抑制 | PPG、ACC | Polar 心率带 | 静坐、站立、玩手机、走路、跑步、上下楼梯 | 静息与运动合并 |
-| [计步](Steps/README.md) | 步数、误计步评估 | ACC | 机械计步器或人工 | 走路、上下楼梯、办公打字、吃饭 | 4 个核心场景 |
+| [计步](Steps/README.md) | 步数、误计步评估 | ACC | 机械计步器或人工 | 走路、上下楼梯、办公打字 | 3 个核心场景 |
 | [体温](Temperature/README.md) | 皮温趋势、冷热响应、睡眠温度 | 温度、PPG、ACC | iButton DS1922L | 静坐办公、玩手机、整晚睡眠 | 指端皮温，不是核心体温 |
-| [血氧](Spo2/README.md) | SpO₂ 校准与验证 | PPG、ACC | Masimo | 静坐、站立、低氧| 低氧为小样本 |
+| [血氧](Spo2/README.md) | SpO₂ 校准与验证 | PPG、ACC | Masimo | 静坐 | 目前仅一个场景，后续补充其他场景 |
 | [佩戴检测](WearDetection/README.md) | 佩戴/非佩戴分类、睡眠误判抑制 | PPG、ACC、温度 | 场景标签 + 人工判断 | 静止、走路、运动、遮挡、高低温、强弱光 | 16 个场景 |
 
 ### 数据规模
 
 | 数据 | 方案设计规模 |
 |---|---|
-| 睡眠 | 10 人 × 4 场景 × 2 手指 |
+| 睡眠 | 10 人 × 4 场景 × 2 手 |
 | 心率 | 10 人 × 8 场景 |
-| 计步 | 10 人 × 4 场景 |
+| 计步 | 10 人 × 3 场景 |
 | 体温 | 10 人 × 4 场景 |
-| 血氧 | 10 人 × 3 场景  |
+| 血氧 | 10 人 × 1 场景  |
 | 佩戴检测 | 10 人 × 16 场景 |
 
 > 上表为采集方案与规模，不等同于最终开源数据量。正式发布时以各 `data/` 目录和数据索引为准。
@@ -77,7 +77,7 @@ ChipletRingSet/
 
 ### 3.1 QC_Algorithm 目录约定
 
-每个算法目录下均包含 `QC_Algorithm/`，用于该模态的数据质量检查和可用性判定。建议结构：
+每个算法目录下均包含 `QC_Algorithm`，用于该模态的数据质量检查和可用性判定。建议结构：
 
 | 文件/目录 | 作用 |
 |---|---|
@@ -90,7 +90,6 @@ ChipletRingSet/
 
 - 训练/评测前先运行对应算法的 `QC_Algorithm`，以确保数据质量。
 - 阈值放在 `qc_config.json`，可根据实际情况调整；数据/固件更新后重新运行。
-- QC 报告与数据版本一起归档，保留运行日期、代码版本和配置。
 
 ---
 
@@ -143,9 +142,7 @@ ChipletRingSet/
   title     = {ChipletRingSet: A Multi-modal Health Dataset for Smart Rings},
   author    = {{Yongxin Team}},
   year      = {2026},
-  version   = {1.1.0},
-  publisher = {Zenodo},
-  doi       = {10.5281/zenodo.XXXXXXX}
+  version   = {1.1.0}
 }
 ```
 
@@ -157,9 +154,9 @@ ChipletRingSet/
 |---|---|
 | [睡眠](Sleep/README.md) | 4 场景、双戒指、PSG/睡眠日志、数据格式 |
 | [心率](HeartRate/README.md) | 静息+运动 8 场景、Polar 金标、数据格式 |
-| [计步](Steps/README.md) | 走路、上下楼梯、办公打字、吃饭 |
+| [计步](Steps/README.md) | 走路、上下楼梯、办公打字 |
 | [体温](Temperature/README.md) | 静坐、玩手机、睡眠、iButton |
-| [血氧](Spo2/README.md) | 静坐、站立、Masimo |
+| [血氧](Spo2/README.md) | 静坐、Masimo |
 | [佩戴检测](WearDetection/README.md) | 16 场景、松紧度、遮挡、高低温、强弱光 |
 
 ---
